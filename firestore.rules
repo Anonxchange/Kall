@@ -1,0 +1,365 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwnerAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'anthonyharris46557@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isWorkspaceMember() {
+      return isOwnerAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/members/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidStaffInvite(data) {
+      return data.keys().hasAll(['email', 'name', 'role', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'name', 'role', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.role in ['staff', 'admin'] &&
+        data.status in ['pending', 'accepted', 'revoked'] &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'inviteId', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.role in ['owner', 'staff', 'admin'] &&
+        (!('inviteId' in data) || isValidId(data.inviteId)) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceConfig(data) {
+      return data.keys().hasAll([
+          'name', 'ownerId', 'ownerName', 'telephonyProvider', 'voiceProvider',
+          'voiceName', 'baseVoiceName', 'monthlyBudgetCents', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'ownerId', 'ownerName', 'phoneNumber', 'telephonyProvider', 'voiceProvider',
+          'voiceId', 'voiceName', 'voiceStylePrompt', 'voiceTranscript', 'baseVoiceName',
+          'monthlyBudgetCents', 'createdAt', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidId(data.ownerId) &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100 &&
+        (!('phoneNumber' in data) || (data.phoneNumber is string && data.phoneNumber.size() <= 32)) &&
+        data.telephonyProvider in ['telnyx', 'twilio', 'plivo'] &&
+        data.voiceProvider in ['fish-audio', 'cartesia', 'elevenlabs', 'self-hosted', 'gemini-voice-design'] &&
+        (!('voiceId' in data) || (data.voiceId is string && data.voiceId.size() <= 160)) &&
+        data.voiceName is string && data.voiceName.size() >= 1 && data.voiceName.size() <= 100 &&
+        (!('voiceStylePrompt' in data) || (data.voiceStylePrompt is string && data.voiceStylePrompt.size() <= 1000)) &&
+        (!('voiceTranscript' in data) || (data.voiceTranscript is string && data.voiceTranscript.size() <= 2000)) &&
+        data.baseVoiceName in ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] &&
+        data.monthlyBudgetCents is int && data.monthlyBudgetCents >= 0 && data.monthlyBudgetCents <= 10000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data) {
+      return data.keys().hasAll(['workspaceId', 'name', 'phone', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'name', 'phone', 'company', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == 'primary' &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 32 &&
+        data.phone.matches('^\\+?[0-9\\-\\s\\(\\)]{4,32}$') &&
+        (!('company' in data) || (data.company is string && data.company.size() <= 120)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSmsMessage(data) {
+      return data.keys().hasAll([
+          'workspaceId', 'contactPhone', 'direction', 'body', 'status',
+          'provider', 'costCents', 'handledByUid', 'handledByName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'workspaceId', 'contactPhone', 'contactName', 'direction', 'body', 'status',
+          'provider', 'providerMessageId', 'costCents', 'handledByUid', 'handledByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.workspaceId == 'primary' &&
+        data.contactPhone is string && data.contactPhone.size() >= 4 && data.contactPhone.size() <= 32 &&
+        (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 100)) &&
+        data.direction in ['inbound', 'outbound'] &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 1600 &&
+        data.status in ['received', 'queued', 'sent', 'delivered', 'failed'] &&
+        data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40 &&
+        (!('providerMessageId' in data) || (data.providerMessageId is string && data.providerMessageId.size() <= 160)) &&
+        data.costCents is number && data.costCents >= 0 && data.costCents <= 10000 &&
+        isValidId(data.handledByUid) &&
+        data.handledByName is string && data.handledByName.size() >= 1 && data.handledByName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCallLog(data) {
+      return data.keys().hasAll([
+          'workspaceId', 'contactPhone', 'direction', 'status', 'voiceMode',
+          'scriptText', 'durationSec', 'telephonyProvider', 'voiceProvider',
+          'estimatedCostCents', 'staffUid', 'staffName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'workspaceId', 'contactPhone', 'contactName', 'direction', 'status', 'voiceMode',
+          'scriptText', 'durationSec', 'telephonyProvider', 'voiceProvider',
+          'providerCallId', 'estimatedCostCents', 'staffUid', 'staffName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.workspaceId == 'primary' &&
+        data.contactPhone is string && data.contactPhone.size() >= 4 && data.contactPhone.size() <= 32 &&
+        (!('contactName' in data) || (data.contactName is string && data.contactName.size() <= 100)) &&
+        data.direction in ['outbound', 'inbound'] &&
+        data.status in ['ringing', 'active', 'completed', 'failed', 'local-preview'] &&
+        data.voiceMode in ['cloned-live', 'scripted-tts'] &&
+        data.scriptText is string && data.scriptText.size() >= 1 && data.scriptText.size() <= 2000 &&
+        data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400 &&
+        data.telephonyProvider is string && data.telephonyProvider.size() >= 1 && data.telephonyProvider.size() <= 40 &&
+        data.voiceProvider is string && data.voiceProvider.size() >= 1 && data.voiceProvider.size() <= 40 &&
+        (!('providerCallId' in data) || (data.providerCallId is string && data.providerCallId.size() <= 160)) &&
+        data.estimatedCostCents is number && data.estimatedCostCents >= 0 && data.estimatedCostCents <= 100000 &&
+        isValidId(data.staffUid) &&
+        data.staffName is string && data.staffName.size() >= 1 && data.staffName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVoiceScript(data) {
+      return data.keys().hasAll(['workspaceId', 'title', 'category', 'text', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'title', 'category', 'text', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.workspaceId == 'primary' &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.category in ['greeting', 'appointment', 'follow-up', 'billing', 'support'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /admins/{userId} {
+      allow get: if isOwnerAdmin() && isValidId(userId);
+      allow list: if isOwnerAdmin();
+      allow create: if isOwnerAdmin() && isValidId(userId) && isValidAdminUser(incoming()) && incoming().uid == userId && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwnerAdmin() && isValidId(userId);
+    }
+
+    match /staffInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isOwnerAdmin() ||
+        (isVerifiedUser() && resource.data.email == request.auth.token.email)
+      );
+      allow list: if isOwnerAdmin() ||
+        (isVerifiedUser() && resource.data.email == request.auth.token.email);
+      allow create: if isOwnerAdmin() && isValidId(inviteId) &&
+        isValidStaffInvite(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(inviteId) &&
+        isValidStaffInvite(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().email == existing().email &&
+        incoming().updatedAt == request.time && (
+          isOwnerAdmin() ||
+          (
+            existing().email == request.auth.token.email &&
+            existing().status == 'pending' &&
+            incoming().status == 'accepted' &&
+            incoming().role == existing().role &&
+            incoming().name == existing().name &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+      allow delete: if isOwnerAdmin() && isValidId(inviteId);
+    }
+
+    match /members/{userId} {
+      allow get: if isValidId(userId) && (
+        isOwnerAdmin() ||
+        (isVerifiedUser() && (request.auth.uid == userId || isWorkspaceMember()))
+      );
+      allow list: if isOwnerAdmin() || (isWorkspaceMember() && resource.data.active == true);
+      allow create: if isVerifiedUser() && isValidId(userId) &&
+        isValidWorkspaceMember(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isOwnerAdmin() ||
+          (
+            userId == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            incoming().role == 'staff' &&
+            incoming().active == true
+          )
+        );
+      allow update: if isVerifiedUser() && isValidId(userId) &&
+        isValidWorkspaceMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (isOwnerAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'updatedAt'])) ||
+          (userId == request.auth.uid && existing().active == true && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isOwnerAdmin() && isValidId(userId);
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && (isWorkspaceMember() || isVerifiedUser());
+      allow list: if isOwnerAdmin();
+      allow create: if isVerifiedUser() && isValidId(workspaceId) &&
+        isValidWorkspaceConfig(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isWorkspaceMember() && isValidId(workspaceId) &&
+        isValidWorkspaceConfig(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'ownerName', 'phoneNumber', 'telephonyProvider', 'voiceProvider',
+          'voiceId', 'voiceName', 'voiceStylePrompt', 'voiceTranscript', 'baseVoiceName',
+          'monthlyBudgetCents', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /contacts/{contactId} {
+      allow get: if isValidId(contactId) && isWorkspaceMember();
+      allow list: if isWorkspaceMember() && resource.data.workspaceId == 'primary';
+      allow create: if isWorkspaceMember() && isValidId(contactId) &&
+        isValidContact(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isWorkspaceMember() && isValidId(contactId) &&
+        isValidContact(incoming()) &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'company', 'notes', 'updatedAt']);
+      allow delete: if isValidId(contactId) && (isOwnerAdmin() || (isWorkspaceMember() && existing().createdBy == request.auth.uid));
+    }
+
+    match /smsMessages/{messageId} {
+      allow get: if isValidId(messageId) && isWorkspaceMember();
+      allow list: if isWorkspaceMember() && resource.data.workspaceId == 'primary';
+      allow create: if isWorkspaceMember() && isValidId(messageId) &&
+        isValidSmsMessage(incoming()) &&
+        incoming().handledByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isWorkspaceMember() && isValidId(messageId) &&
+        isValidSmsMessage(incoming()) &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().direction == existing().direction &&
+        incoming().body == existing().body &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isOwnerAdmin() ||
+          (
+            existing().status != 'delivered' &&
+            existing().status != 'failed' &&
+            incoming().handledByUid == existing().handledByUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'providerMessageId', 'updatedAt'])
+          )
+        );
+      allow delete: if isOwnerAdmin() && isValidId(messageId);
+    }
+
+    match /callLogs/{callId} {
+      allow get: if isValidId(callId) && isWorkspaceMember();
+      allow list: if isWorkspaceMember() && resource.data.workspaceId == 'primary';
+      allow create: if isWorkspaceMember() && isValidId(callId) &&
+        isValidCallLog(incoming()) &&
+        incoming().staffUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isWorkspaceMember() && isValidId(callId) &&
+        isValidCallLog(incoming()) &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().direction == existing().direction &&
+        incoming().staffUid == existing().staffUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isOwnerAdmin() ||
+          (
+            existing().staffUid == request.auth.uid &&
+            existing().status != 'completed' &&
+            existing().status != 'failed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'durationSec', 'scriptText', 'providerCallId', 'estimatedCostCents', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isOwnerAdmin() && isValidId(callId);
+    }
+
+    match /voiceScripts/{scriptId} {
+      allow get: if isValidId(scriptId) && isWorkspaceMember();
+      allow list: if isWorkspaceMember() && resource.data.workspaceId == 'primary';
+      allow create: if isWorkspaceMember() && isValidId(scriptId) &&
+        isValidVoiceScript(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isWorkspaceMember() && isValidId(scriptId) &&
+        isValidVoiceScript(incoming()) &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isOwnerAdmin() || existing().createdBy == request.auth.uid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'text', 'updatedAt']);
+      allow delete: if isValidId(scriptId) && (isOwnerAdmin() || (isWorkspaceMember() && existing().createdBy == request.auth.uid));
+    }
+  }
+}

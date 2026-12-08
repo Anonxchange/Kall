@@ -1,0 +1,178 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Explicit admin user record granting workspace administrative access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Invitation created by the owner allowing a staff member to join the workspace.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["staff", "admin"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "name", "role", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Active staff or owner member authorized to place cloned-voice calls and reply to SMS.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["owner", "staff", "admin"] },
+        "inviteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "WorkspaceConfig": {
+      "title": "WorkspaceConfig",
+      "description": "Shared workspace telephony settings and owner cloned voice profile.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "phoneNumber": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "telephonyProvider": { "type": "string", "enum": ["telnyx", "twilio", "plivo"] },
+        "voiceProvider": { "type": "string", "enum": ["fish-audio", "cartesia", "elevenlabs", "self-hosted", "gemini-voice-design"] },
+        "voiceId": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "voiceName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "voiceStylePrompt": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "voiceTranscript": { "type": "string", "minLength": 0, "maxLength": 2000 },
+        "baseVoiceName": { "type": "string", "enum": ["Puck", "Charon", "Kore", "Fenrir", "Zephyr"] },
+        "monthlyBudgetCents": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "ownerName", "telephonyProvider", "voiceProvider", "voiceName", "baseVoiceName", "monthlyBudgetCents", "createdAt", "updatedAt"]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Customer or lead contact record for calling and SMS messaging.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "phone": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^\\+?[0-9\\-\\s\\(\\)]{4,32}$" },
+        "company": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "notes": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "name", "phone", "createdBy", "createdAt", "updatedAt"]
+    },
+    "SmsMessage": {
+      "title": "SmsMessage",
+      "description": "Inbound or outbound SMS message in the shared staff inbox.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contactPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "contactName": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "direction": { "type": "string", "enum": ["inbound", "outbound"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1600 },
+        "status": { "type": "string", "enum": ["received", "queued", "sent", "delivered", "failed"] },
+        "provider": { "type": "string", "maxLength": 40 },
+        "providerMessageId": { "type": "string", "maxLength": 160 },
+        "costCents": { "type": "number" },
+        "handledByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "handledByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "contactPhone", "direction", "body", "status", "provider", "costCents", "handledByUid", "handledByName", "createdAt", "updatedAt"]
+    },
+    "CallLog": {
+      "title": "CallLog",
+      "description": "Call record placed by staff using the owner's cloned voice.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contactPhone": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "contactName": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "direction": { "type": "string", "enum": ["outbound", "inbound"] },
+        "status": { "type": "string", "enum": ["ringing", "active", "completed", "failed", "local-preview"] },
+        "voiceMode": { "type": "string", "enum": ["cloned-live", "scripted-tts"] },
+        "scriptText": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "durationSec": { "type": "integer" },
+        "telephonyProvider": { "type": "string", "maxLength": 40 },
+        "voiceProvider": { "type": "string", "maxLength": 40 },
+        "providerCallId": { "type": "string", "maxLength": 160 },
+        "estimatedCostCents": { "type": "number" },
+        "staffUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "staffName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "contactPhone", "direction", "status", "voiceMode", "scriptText", "durationSec", "telephonyProvider", "voiceProvider", "estimatedCostCents", "staffUid", "staffName", "createdAt", "updatedAt"]
+    },
+    "VoiceScript": {
+      "title": "VoiceScript",
+      "description": "Reusable quick-speak phrase or call script spoken in the owner's cloned voice.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["greeting", "appointment", "follow-up", "billing", "support"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "title", "category", "text", "createdBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Explicit admin users."
+    },
+    "/staffInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Pending and accepted staff invitations."
+    },
+    "/members/{userId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Active workspace members with role metadata."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceConfig" },
+      "description": "Workspace telephony and cloned voice configuration."
+    },
+    "/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Workspace contact directory."
+    },
+    "/smsMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/SmsMessage" },
+      "description": "Inbound and outbound SMS log."
+    },
+    "/callLogs/{callId}": {
+      "schema": { "$ref": "#/entities/CallLog" },
+      "description": "Cloned-voice call log."
+    },
+    "/voiceScripts/{scriptId}": {
+      "schema": { "$ref": "#/entities/VoiceScript" },
+      "description": "Reusable quick-speak scripts for staff calls."
+    }
+  }
+}
