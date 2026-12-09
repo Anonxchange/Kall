@@ -395,118 +395,162 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !user || accessState !== 'granted') return;
     const controller = new AbortController();
+    const handledIncomingIds = new Set<string>();
+
+    const triggerIncomingCallPopup = (payload: IncomingCallEvent) => {
+      if (!payload.providerCallId) return;
+      if (incomingCallRef.current?.providerCallId === payload.providerCallId) return;
+      if (handledIncomingIds.has(payload.providerCallId)) return;
+      handledIncomingIds.add(payload.providerCallId);
+
+      const normalizedFrom = payload.fromPhone.replace(/\D/g, '');
+      const matchedContact = contactsRef.current.find(
+        (c) => c.phone.replace(/\D/g, '') === normalizedFrom,
+      );
+      stopInboundRing();
+      inboundRingStopRef.current = startInboundRingtone();
+      setIncomingCall({
+        ...payload,
+        contactName: matchedContact?.name || payload.contactName || '',
+      });
+    };
 
     const listenWebhooks = async () => {
+      let backoffMs = 1500;
+      while (!controller.signal.aborted) {
+        try {
+          const token = await user.getIdToken();
+          const resp = await fetch('/api/webhooks/stream', {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+          });
+          if (!resp.ok || !resp.body) {
+            throw new Error(`Stream status ${resp.status}`);
+          }
+          backoffMs = 1500;
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (!controller.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split('\n\n');
+            buffer = frames.pop() || '';
+            for (const frame of frames) {
+              const eventLine = frame.split('\n').find((l) => l.startsWith('event: '));
+              const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
+              if (!eventLine || !dataLine) continue;
+              const eventType = eventLine.slice(7).trim();
+
+              if (eventType === 'incoming_call') {
+                try {
+                  const payload = JSON.parse(dataLine.slice(6)) as IncomingCallEvent;
+                  triggerIncomingCallPopup(payload);
+                } catch {
+                  // Ignore malformed incoming_call event
+                }
+                continue;
+              }
+
+              if (eventType === 'call_status') {
+                try {
+                  const payload = JSON.parse(dataLine.slice(6)) as CallStatusEvent;
+                  if (!payload.providerCallId) continue;
+                  setLastCallStatus({ ...payload, seq: Date.now() });
+                  if (
+                    incomingCallRef.current &&
+                    incomingCallRef.current.providerCallId === payload.providerCallId &&
+                    (payload.status === 'active' || payload.status === 'completed' || payload.status === 'failed')
+                  ) {
+                    stopInboundRing();
+                    if (payload.status !== 'active') {
+                      playHangupTone();
+                    }
+                    setIncomingCall(null);
+                  }
+                } catch {
+                  // Ignore malformed call_status event
+                }
+                continue;
+              }
+
+              if (eventType !== 'sms') continue;
+              try {
+                const payload = JSON.parse(dataLine.slice(6)) as {
+                  id: string;
+                  fromPhone: string;
+                  body: string;
+                  provider: string;
+                  providerMessageId: string;
+                };
+                if (!payload.id || processedWebhookIds.current.has(payload.id)) continue;
+                processedWebhookIds.current.add(payload.id);
+
+                const msgRef = doc(db, 'smsMessages', `sms_${payload.id}`);
+                const existing = await getDoc(msgRef).catch(() => null);
+                if (existing?.exists()) continue;
+
+                await setDoc(msgRef, {
+                  workspaceId: WORKSPACE_ID,
+                  contactPhone: payload.fromPhone,
+                  contactName: '',
+                  direction: 'inbound',
+                  body: payload.body,
+                  status: 'received',
+                  provider: payload.provider || 'telnyx',
+                  providerMessageId: payload.providerMessageId || '',
+                  costCents: 0.4,
+                  handledByUid: user.uid,
+                  handledByName: user.displayName || user.email || 'Staff',
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                }).catch((err) =>
+                  handleFirestoreError(err, OperationType.CREATE, `smsMessages/sms_${payload.id}`),
+                );
+              } catch {
+                // Ignore malformed SSE event
+              }
+            }
+          }
+        } catch {
+          // Stream aborted or disconnected; retry below if still mounted
+        }
+        if (controller.signal.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        backoffMs = Math.min(8000, backoffMs + 1500);
+      }
+    };
+
+    const pollPendingIncoming = async () => {
       try {
         const token = await user.getIdToken();
-        const resp = await fetch('/api/webhooks/stream', {
+        const resp = await fetch('/api/calls/inbound/pending', {
           headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         });
-        if (!resp.ok || !resp.body) return;
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split('\n\n');
-          buffer = frames.pop() || '';
-          for (const frame of frames) {
-            const eventLine = frame.split('\n').find((l) => l.startsWith('event: '));
-            const dataLine = frame.split('\n').find((l) => l.startsWith('data: '));
-            if (!eventLine || !dataLine) continue;
-            const eventType = eventLine.slice(7).trim();
-
-            if (eventType === 'incoming_call') {
-              try {
-                const payload = JSON.parse(dataLine.slice(6)) as IncomingCallEvent;
-                if (!payload.providerCallId) continue;
-                const normalizedFrom = payload.fromPhone.replace(/\D/g, '');
-                const matchedContact = contactsRef.current.find(
-                  (c) => c.phone.replace(/\D/g, '') === normalizedFrom,
-                );
-                stopInboundRing();
-                inboundRingStopRef.current = startInboundRingtone();
-                setIncomingCall({
-                  ...payload,
-                  contactName: matchedContact?.name || payload.contactName || '',
-                });
-              } catch {
-                // Ignore malformed incoming_call event
-              }
-              continue;
-            }
-
-            if (eventType === 'call_status') {
-              try {
-                const payload = JSON.parse(dataLine.slice(6)) as CallStatusEvent;
-                if (!payload.providerCallId) continue;
-                setLastCallStatus({ ...payload, seq: Date.now() });
-                if (
-                  incomingCallRef.current &&
-                  incomingCallRef.current.providerCallId === payload.providerCallId &&
-                  (payload.status === 'active' || payload.status === 'completed' || payload.status === 'failed')
-                ) {
-                  stopInboundRing();
-                  if (payload.status !== 'active') {
-                    playHangupTone();
-                  }
-                  setIncomingCall(null);
-                }
-              } catch {
-                // Ignore malformed call_status event
-              }
-              continue;
-            }
-
-            if (eventType !== 'sms') continue;
-            try {
-              const payload = JSON.parse(dataLine.slice(6)) as {
-                id: string;
-                fromPhone: string;
-                body: string;
-                provider: string;
-                providerMessageId: string;
-              };
-              if (!payload.id || processedWebhookIds.current.has(payload.id)) continue;
-              processedWebhookIds.current.add(payload.id);
-
-              const msgRef = doc(db, 'smsMessages', `sms_${payload.id}`);
-              const existing = await getDoc(msgRef).catch(() => null);
-              if (existing?.exists()) continue;
-
-              await setDoc(msgRef, {
-                workspaceId: WORKSPACE_ID,
-                contactPhone: payload.fromPhone,
-                contactName: '',
-                direction: 'inbound',
-                body: payload.body,
-                status: 'received',
-                provider: payload.provider || 'telnyx',
-                providerMessageId: payload.providerMessageId || '',
-                costCents: 0.4,
-                handledByUid: user.uid,
-                handledByName: user.displayName || user.email || 'Staff',
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              }).catch((err) =>
-                handleFirestoreError(err, OperationType.CREATE, `smsMessages/sms_${payload.id}`),
-              );
-            } catch {
-              // Ignore malformed SSE event
-            }
-          }
+        if (!resp.ok) return;
+        const data = await readJsonResponse<{ pending?: IncomingCallEvent[] }>(resp);
+        const list = data.pending || [];
+        if (list.length > 0 && !incomingCallRef.current) {
+          triggerIncomingCallPopup(list[0]);
         }
       } catch {
-        // Stream aborted or disconnected
+        // Ignore transient poll error
       }
     };
 
     void listenWebhooks();
-    return () => controller.abort();
+    void pollPendingIncoming();
+    const pendingInterval = setInterval(() => {
+      void pollPendingIncoming();
+    }, 2500);
+
+    return () => {
+      controller.abort();
+      clearInterval(pendingInterval);
+    };
   }, [authReady, user, accessState, stopInboundRing]);
 
   const handleSignIn = async () => {

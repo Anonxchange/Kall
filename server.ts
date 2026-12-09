@@ -455,33 +455,52 @@ async function synthesizeVoiceClip(params: {
       ? baseVoiceName
       : 'Charon';
 
-  const ttsResp = await ttsAi.models.generateContent({
-    model: 'gemini-3.8-flash-lite-tts',
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          {
-            text,
-            speechMetadata: {
-              style: stylePrompt || 'Warm, clear, conversational business owner tone',
-            },
-          } as { text: string },
-        ],
-      },
-    ],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: chosenVoice },
-        },
-      },
-    },
-  });
+  const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+  let ttsResp: Awaited<ReturnType<typeof ttsAi.models.generateContent>> | null = null;
+  let lastTtsErr: unknown = null;
 
-  const base64Audio = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  for (const modelName of ttsModels) {
+    try {
+      ttsResp = await withGeminiRetry(() =>
+        ttsAi.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text,
+                  speechMetadata: {
+                    style: stylePrompt || 'Warm, clear, conversational business owner tone',
+                  },
+                } as { text: string },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: chosenVoice },
+              },
+            },
+          },
+        }),
+      );
+      if (ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data) {
+        break;
+      }
+    } catch (err) {
+      lastTtsErr = err;
+      if (!isTransientGeminiError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  const base64Audio = ttsResp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
   if (!base64Audio) {
+    if (lastTtsErr) throw lastTtsErr;
     throw new Error('Gemini TTS did not return an audio payload.');
   }
   const rawBuf = Buffer.from(base64Audio, 'base64');
@@ -492,6 +511,78 @@ async function synthesizeVoiceClip(params: {
     provider: 'gemini-voice-design',
     estimatedCostCents: Number(((charCount / 1000) * 0.5).toFixed(3)),
   };
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /\b(503|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|temporarily/i.test(msg);
+}
+
+function formatFriendlyError(err: unknown, fallback: string): { status: number; message: string } {
+  if (isTransientGeminiError(err)) {
+    return {
+      status: 503,
+      message: 'Voice AI is experiencing a brief traffic spike. Please try again in a few seconds.',
+    };
+  }
+  return {
+    status: 500,
+    message: err instanceof Error ? err.message : fallback,
+  };
+}
+
+async function withGeminiRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientGeminiError(err) || attempt === retries) {
+        throw err;
+      }
+      const delayMs = 450 * (attempt + 1) + Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+async function transcribeAudioWithFallback(safeMime: string, audioBase64: string): Promise<string> {
+  const prompt =
+    'Transcribe the exact spoken words cleanly with natural punctuation. Return only the spoken words, nothing else.';
+  let lastErr: unknown;
+
+  for (const modelName of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
+    try {
+      const resp = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: {
+            parts: [{ inlineData: { mimeType: safeMime, data: audioBase64 } }, { text: prompt }],
+          },
+        }),
+      );
+      return (resp.text || '').trim().slice(0, 1500);
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientGeminiError(err)) throw err;
+    }
+  }
+
+  try {
+    const resp = await withGeminiRetry(() =>
+      ttsAi.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [{ inlineData: { mimeType: safeMime, data: audioBase64 } }, { text: prompt }],
+        },
+      }),
+    );
+    return (resp.text || '').trim().slice(0, 1500);
+  } catch (err) {
+    throw lastErr || err;
+  }
 }
 
 function ensurePlayableWavBuffer(buf: Buffer): Buffer {
@@ -715,15 +806,19 @@ async function startServer() {
   app.all('/api/twilio/inbound-wait/:callSid', (req, res) => {
     const callSid = req.params.callSid;
     const rec = liveCallStore.get(callSid);
+    const rawCallStatus = String(
+      (req.body as Record<string, string>)?.CallStatus || req.query.CallStatus || '',
+    ).toLowerCase();
+    const isTerminalCarrierStatus = ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(rawCallStatus);
     const baseUrl = getBaseUrl(req);
-    if (!rec || rec.declined) {
+    if (rec?.declined || rec?.status === 'completed' || rec?.status === 'failed' || isTerminalCarrierStatus) {
       res
         .status(200)
         .type('text/xml')
         .send('<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/><Hangup/></Response>');
       return;
     }
-    if (rec.status === 'active') {
+    if (rec?.status === 'active') {
       res
         .status(200)
         .type('text/xml')
@@ -777,29 +872,31 @@ async function startServer() {
         }
 
         try {
-          const analysisResp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: {
-              parts: [
-                { inlineData: { mimeType: safeMime, data: audioBase64 } },
-                {
-                  text: 'Listen to this audio sample. Transcribe what is said word for word, analyze the speaker vocal timbre, cadence, pitch range, and energy, recommend the closest base voice from Puck, Charon, Kore, Fenrir, Zephyr, and write a concise TTS speaking style instruction.',
-                },
-              ],
-            },
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  transcript: { type: Type.STRING },
-                  stylePrompt: { type: Type.STRING },
-                  baseVoiceName: { type: Type.STRING },
-                },
-                required: ['stylePrompt', 'baseVoiceName'],
+          const analysisResp = await withGeminiRetry(() =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: {
+                parts: [
+                  { inlineData: { mimeType: safeMime, data: audioBase64 } },
+                  {
+                    text: 'Listen to this audio sample. Transcribe what is said word for word, analyze the speaker vocal timbre, cadence, pitch range, and energy, recommend the closest base voice from Puck, Charon, Kore, Fenrir, Zephyr, and write a concise TTS speaking style instruction.',
+                  },
+                ],
               },
-            },
-          });
+              config: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    transcript: { type: Type.STRING },
+                    stylePrompt: { type: Type.STRING },
+                    baseVoiceName: { type: Type.STRING },
+                  },
+                  required: ['stylePrompt', 'baseVoiceName'],
+                },
+              },
+            }),
+          );
           const parsed = JSON.parse((analysisResp.text || '{}').trim()) as {
             transcript?: string;
             stylePrompt?: string;
@@ -945,7 +1042,8 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Synthesize error:', err);
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Speech synthesis failed.' });
+      const formatted = formatFriendlyError(err, 'Speech synthesis failed.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -988,18 +1086,7 @@ async function startServer() {
         const baseMime = typeof mimeType === 'string' ? mimeType.split(';')[0].trim().toLowerCase() : '';
         const safeMime =
           /^audio\/(wav|mpeg|mp3|webm|ogg|mp4|x-m4a)$/.test(baseMime) ? baseMime : 'audio/webm';
-        const sttResp = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: {
-            parts: [
-              { inlineData: { mimeType: safeMime, data: audioBase64 } },
-              {
-                text: 'Transcribe the exact spoken words cleanly with natural punctuation. Return only the spoken words, nothing else.',
-              },
-            ],
-          },
-        });
-        spokenText = (sttResp.text || '').trim().slice(0, 1500);
+        spokenText = await transcribeAudioWithFallback(safeMime, audioBase64);
         if (!spokenText) {
           res.status(400).json({ error: 'No clear speech detected in your opening voice clip.' });
           return;
@@ -1153,7 +1240,8 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Outbound call error:', err);
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Outbound call failed.' });
+      const formatted = formatFriendlyError(err, 'Outbound call failed.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -1199,7 +1287,8 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Mid-call speak error:', err);
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Live voice speak failed.' });
+      const formatted = formatFriendlyError(err, 'Live voice speak failed.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -1227,18 +1316,7 @@ async function startServer() {
       const safeMime =
         /^audio\/(wav|mpeg|mp3|webm|ogg|mp4|x-m4a)$/.test(baseMime) ? baseMime : 'audio/webm';
 
-      const sttResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            { inlineData: { mimeType: safeMime, data: audioBase64 } },
-            {
-              text: 'Transcribe the exact spoken words cleanly with natural punctuation. Return only the spoken words, nothing else.',
-            },
-          ],
-        },
-      });
-      const transcript = (sttResp.text || '').trim().slice(0, 1500);
+      const transcript = await transcribeAudioWithFallback(safeMime, audioBase64);
       if (!transcript) {
         res.status(400).json({ error: 'No clear speech detected. Please try speaking closer to the microphone.' });
         return;
@@ -1272,7 +1350,8 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Mid-call speak-audio error:', err);
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Mic-to-cloned-voice failed.' });
+      const formatted = formatFriendlyError(err, 'Mic-to-cloned-voice failed.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
@@ -1369,15 +1448,118 @@ async function startServer() {
     }
   });
 
+  app.get('/api/calls/inbound/pending', requireAuth, async (_req, res) => {
+    try {
+      pruneLiveCalls();
+      const pending: IncomingCallEvent[] = [];
+      for (const [id, rec] of liveCallStore.entries()) {
+        if (rec.direction === 'inbound' && rec.status === 'ringing' && !rec.declined) {
+          pending.push({
+            id,
+            providerCallId: id,
+            fromPhone: rec.fromPhone || 'Unknown caller',
+            toPhone: rec.toPhone || '',
+            provider: rec.provider,
+            receivedAt: new Date(rec.updatedAt).toISOString(),
+          });
+        }
+      }
+      if (
+        pending.length === 0 &&
+        process.env.TWILIO_ACCOUNT_SID &&
+        process.env.TWILIO_AUTH_TOKEN
+      ) {
+        const sid = process.env.TWILIO_ACCOUNT_SID;
+        const authToken = process.env.TWILIO_AUTH_TOKEN;
+        const r = await fetch(
+          `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json?Status=ringing&PageSize=5`,
+          {
+            headers: {
+              Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+            },
+          },
+        ).catch(() => null);
+        if (r?.ok) {
+          const data = (await r.json()) as {
+            calls?: Array<{ sid?: string; from?: string; to?: string; direction?: string }>;
+          };
+          for (const c of data.calls || []) {
+            if (c.sid && c.direction?.includes('inbound')) {
+              const existing = liveCallStore.get(c.sid);
+              if (existing?.declined || existing?.status === 'active') continue;
+              if (!existing) {
+                liveCallStore.set(c.sid, {
+                  status: 'ringing',
+                  provider: 'twilio',
+                  direction: 'inbound',
+                  fromPhone: c.from || 'Unknown caller',
+                  toPhone: c.to || '',
+                  pendingClipIds: [],
+                  updatedAt: Date.now(),
+                });
+              }
+              pending.push({
+                id: c.sid,
+                providerCallId: c.sid,
+                fromPhone: c.from || 'Unknown caller',
+                toPhone: c.to || '',
+                provider: 'twilio',
+                receivedAt: new Date().toISOString(),
+              });
+            }
+          }
+        }
+      }
+      res.json({ pending });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Pending call lookup failed.' });
+    }
+  });
+
   app.post('/api/calls/inbound/:providerCallId/answer', requireAuth, async (req, res) => {
     try {
       const providerCallId = req.params.providerCallId;
-      const rec = liveCallStore.get(providerCallId);
+      const baseUrl = getBaseUrl(req);
+      let rec = liveCallStore.get(providerCallId);
       if (rec) {
         rec.status = 'active';
         rec.updatedAt = Date.now();
+      } else if (providerCallId.startsWith('CA')) {
+        pruneLiveCalls();
+        rec = {
+          status: 'active',
+          provider: 'twilio',
+          direction: 'inbound',
+          fromPhone: '',
+          toPhone: process.env.TWILIO_FROM_NUMBER || '',
+          pendingClipIds: [],
+          updatedAt: Date.now(),
+        };
+        liveCallStore.set(providerCallId, rec);
       }
-      if (rec?.provider === 'telnyx' && process.env.TELNYX_API_KEY) {
+
+      if (
+        (rec?.provider === 'twilio' || providerCallId.startsWith('CA')) &&
+        process.env.TWILIO_ACCOUNT_SID &&
+        process.env.TWILIO_AUTH_TOKEN
+      ) {
+        const sid = process.env.TWILIO_ACCOUNT_SID;
+        const authToken = process.env.TWILIO_AUTH_TOKEN;
+        await fetch(
+          `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(providerCallId)}.json`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams({
+              Url: `${baseUrl}/api/twilio/call-loop/${encodeURIComponent(providerCallId)}`,
+              Method: 'POST',
+            }),
+          },
+        ).catch(() => {});
+      } else if (rec?.provider === 'telnyx' && process.env.TELNYX_API_KEY) {
         const ansResp = await fetch(
           `https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}/actions/answer`,
           {
@@ -1655,18 +1837,17 @@ async function startServer() {
     res.status(200).json({ received: true });
   });
 
-  app.post('/api/webhooks/twilio/sms', (req, res) => {
+  app.all('/api/webhooks/twilio/sms', (req, res) => {
     const secret = process.env.WEBHOOK_SECRET;
     if (secret && req.headers['x-webhook-secret'] !== secret) {
       res.status(401).send('Unauthorized');
       return;
     }
-    const { From, To, Body, MessageSid } = req.body as {
-      From?: string;
-      To?: string;
-      Body?: string;
-      MessageSid?: string;
+    const params = {
+      ...(req.query as Record<string, string>),
+      ...(req.body as Record<string, string>),
     };
+    const { From, To, Body, MessageSid } = params;
     if (From && Body) {
       broadcastInboundSms({
         id: crypto.randomBytes(8).toString('hex'),
@@ -1772,17 +1953,17 @@ async function startServer() {
     res.status(200).json({ received: true });
   });
 
-  app.post('/api/webhooks/twilio/call', (req, res) => {
+  app.all('/api/webhooks/twilio/call', (req, res) => {
     const secret = process.env.WEBHOOK_SECRET;
     if (secret && req.headers['x-webhook-secret'] !== secret) {
       res.status(401).send('Unauthorized');
       return;
     }
-    const { CallSid, From, To } = req.body as {
-      CallSid?: string;
-      From?: string;
-      To?: string;
+    const params = {
+      ...(req.query as Record<string, string>),
+      ...(req.body as Record<string, string>),
     };
+    const { CallSid, From, To } = params;
     const baseUrl = getBaseUrl(req);
     if (CallSid) {
       pruneLiveCalls();
@@ -1807,20 +1988,24 @@ async function startServer() {
         .status(200)
         .type('text/xml')
         .send(
-          `<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="2"/><Redirect method="POST">${baseUrl}/api/twilio/inbound-wait/${encodeURIComponent(CallSid)}</Redirect></Response>`,
+          `<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="1"/><Redirect method="POST">${baseUrl}/api/twilio/inbound-wait/${encodeURIComponent(CallSid)}</Redirect></Response>`,
         );
       return;
     }
     res.status(200).type('text/xml').send('<Response><Hangup/></Response>');
   });
 
-  app.post('/api/webhooks/twilio/call-status', (req, res) => {
+  app.all('/api/webhooks/twilio/call-status', (req, res) => {
     const secret = process.env.WEBHOOK_SECRET;
     if (secret && req.headers['x-webhook-secret'] !== secret) {
       res.status(401).send('Unauthorized');
       return;
     }
-    const { CallSid, CallStatus } = req.body as { CallSid?: string; CallStatus?: string };
+    const params = {
+      ...(req.query as Record<string, string>),
+      ...(req.body as Record<string, string>),
+    };
+    const { CallSid, CallStatus } = params;
     if (CallSid && CallStatus) {
       const raw = CallStatus.toLowerCase();
       const mapped: CallStatusEvent['status'] =
@@ -1861,14 +2046,17 @@ async function startServer() {
           ? `Write a short, friendly, natural SMS reply (under 240 characters, no hashtags or emojis) on behalf of ${ownerName || 'the business owner'}. Customer message or topic: ${context.slice(0, 800)}`
           : `Write a natural, spoken phone script (2-3 short sentences, conversational and clear for text-to-speech) for ${ownerName || 'the business owner'}'s cloned voice. Call goal: ${context.slice(0, 800)}`;
 
-      const resp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-      });
+      const resp = await withGeminiRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+        }),
+      );
       res.json({ draft: (resp.text || '').trim() });
     } catch (err) {
       console.error('AI draft error:', err);
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Draft generation failed.' });
+      const formatted = formatFriendlyError(err, 'Draft generation failed.');
+      res.status(formatted.status).json({ error: formatted.message });
     }
   });
 

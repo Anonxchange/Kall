@@ -208,38 +208,62 @@ export function StackCostPanel({ providerStatus, callLogs, smsMessages }: StackC
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700">Telnyx Inbound SMS &amp; Call Webhooks</span>
-              <button
-                type="button"
-                onClick={() => handleCopy('telnyx-call', providerStatus?.callWebhookUrlTelnyx || '/api/webhooks/telnyx/call')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800"
-              >
-                {copiedKey === 'telnyx-call' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedKey === 'telnyx-call' ? 'Copied' : 'Copy Call URL'}
-              </button>
+              <span className="text-xs font-semibold text-slate-700">Inbound Call &amp; SMS Webhooks</span>
             </div>
-            <p className="text-xs font-mono text-slate-600 break-all">
-              Call: {providerStatus?.callWebhookUrlTelnyx || '/api/webhooks/telnyx/call'}
-            </p>
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-mono text-slate-600 break-all">
-                SMS: {providerStatus?.webhookUrlTelnyx || '/api/webhooks/telnyx/sms'}
-              </p>
-              <button
-                type="button"
-                onClick={() => handleCopy('telnyx', providerStatus?.webhookUrlTelnyx || '/api/webhooks/telnyx/sms')}
-                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 shrink-0"
-              >
-                {copiedKey === 'telnyx' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedKey === 'telnyx' ? 'Copied' : 'Copy SMS'}
-              </button>
+            <div className="space-y-1.5 pt-0.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-mono text-slate-600 break-all">
+                  Twilio Call: {providerStatus?.callWebhookUrlTwilio || '/api/webhooks/twilio/call'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('twilio-call', providerStatus?.callWebhookUrlTwilio || '/api/webhooks/twilio/call')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 shrink-0"
+                >
+                  {copiedKey === 'twilio-call' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'twilio-call' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-mono text-slate-600 break-all">
+                  Twilio SMS: {providerStatus?.webhookUrlTwilio || '/api/webhooks/twilio/sms'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('twilio-sms', providerStatus?.webhookUrlTwilio || '/api/webhooks/twilio/sms')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 shrink-0"
+                >
+                  {copiedKey === 'twilio-sms' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'twilio-sms' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                <p className="text-xs font-mono text-slate-600 break-all">
+                  Telnyx Call: {providerStatus?.callWebhookUrlTelnyx || '/api/webhooks/telnyx/call'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('telnyx-call', providerStatus?.callWebhookUrlTelnyx || '/api/webhooks/telnyx/call')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 shrink-0"
+                >
+                  {copiedKey === 'telnyx-call' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'telnyx-call' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-mono text-slate-600 break-all">
+                  Telnyx SMS: {providerStatus?.webhookUrlTelnyx || '/api/webhooks/telnyx/sms'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('telnyx', providerStatus?.webhookUrlTelnyx || '/api/webhooks/telnyx/sms')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 shrink-0"
+                >
+                  {copiedKey === 'telnyx' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'telnyx' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             </div>
-            <p className="text-xs text-slate-500">
-              Twilio Call Webhook:{' '}
-              <code className="font-mono break-all">
-                {providerStatus?.callWebhookUrlTwilio || '/api/webhooks/twilio/call'}
-              </code>
-            </p>
           </div>
 
           <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2">

@@ -142,6 +142,7 @@ export function DialerPanel({
   const pendingOpeningClipRef = useRef<{ base64: string; mimeType: string } | null>(null);
   const finalizedLogIdsRef = useRef<Set<string>>(new Set());
   const autoMicStartedForCallRef = useRef<string>('');
+  const preWarmedStreamRef = useRef<MediaStream | null>(null);
 
   const stopOutboundRing = () => {
     if (outboundRingStopRef.current) {
@@ -426,6 +427,21 @@ export function DialerPanel({
     outboundRingStopRef.current = startOutboundRingback();
     setCalling(true);
 
+    if (!preWarmedStreamRef.current && navigator.mediaDevices?.getUserMedia) {
+      void navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+        .then((stream) => {
+          preWarmedStreamRef.current = stream;
+        })
+        .catch(() => {});
+    }
+
     try {
       const token = await getToken();
       const resp = await fetch('/api/calls/outbound', {
@@ -497,6 +513,10 @@ export function DialerPanel({
       });
     } catch (err) {
       stopOutboundRing();
+      if (preWarmedStreamRef.current) {
+        preWarmedStreamRef.current.getTracks().forEach((t) => t.stop());
+        preWarmedStreamRef.current = null;
+      }
       pendingOpeningClipRef.current = null;
       setErrorMsg(err instanceof Error ? err.message : 'Outbound call failed.');
     } finally {
@@ -554,6 +574,10 @@ export function DialerPanel({
   };
 
   function stopLiveMicSession() {
+    if (preWarmedStreamRef.current) {
+      preWarmedStreamRef.current.getTracks().forEach((t) => t.stop());
+      preWarmedStreamRef.current = null;
+    }
     const session = micSessionRef.current;
     if (!session) return;
     session.active = false;
@@ -644,13 +668,18 @@ export function DialerPanel({
     if (!activeCallRef.current || micSessionRef.current?.active) return;
     setErrorMsg('');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
+      const preWarmed = preWarmedStreamRef.current;
+      preWarmedStreamRef.current = null;
+      const stream =
+        preWarmed && preWarmed.getAudioTracks().some((t) => t.readyState === 'live')
+          ? preWarmed
+          : await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
       if (!activeCallRef.current || activeCallRef.current.phase !== 'connected') {
         stream.getTracks().forEach((t) => t.stop());
         return;
@@ -723,6 +752,7 @@ export function DialerPanel({
 
       if (analyser) {
         const dataBuf = new Uint8Array(analyser.fftSize);
+        let noiseFloor = 0.004;
         session.vadTimer = setInterval(() => {
           if (!session.active || !analyser) return;
           if (
@@ -740,20 +770,24 @@ export function DialerPanel({
             sumSq += norm * norm;
           }
           const rms = Math.sqrt(sumSq / dataBuf.length);
-          setMicLevel(Math.min(100, Math.round(rms * 420)));
+          setMicLevel(Math.min(100, Math.round(rms * 900)));
 
+          const threshold = Math.max(0.009, noiseFloor * 2.1);
           const now = Date.now();
-          if (rms > 0.025) {
+          if (rms > threshold) {
             session.speechDetected = true;
             session.silenceSince = 0;
             setMicSpeechDetected(true);
-          } else if (session.speechDetected) {
-            if (!session.silenceSince) session.silenceSince = now;
-            if (now - session.silenceSince >= 1050) {
-              if (session.recorder && session.recorder.state === 'recording') {
-                session.recorder.stop();
+          } else {
+            noiseFloor = Math.min(0.015, noiseFloor * 0.92 + rms * 0.08);
+            if (session.speechDetected) {
+              if (!session.silenceSince) session.silenceSince = now;
+              if (now - session.silenceSince >= 750) {
+                if (session.recorder && session.recorder.state === 'recording') {
+                  session.recorder.stop();
+                }
+                return;
               }
-              return;
             }
           }
 
@@ -761,7 +795,7 @@ export function DialerPanel({
             if (session.recorder && session.recorder.state === 'recording') {
               session.recorder.stop();
             }
-          } else if (!session.speechDetected && now - session.segmentStartedAt >= 6500) {
+          } else if (!session.speechDetected && now - session.segmentStartedAt >= 7000) {
             session.discardSegment = true;
             if (session.recorder && session.recorder.state === 'recording') {
               session.recorder.stop();
@@ -771,7 +805,7 @@ export function DialerPanel({
       }
     } catch {
       stopLiveMicSession();
-      setErrorMsg('Microphone permission is required to talk live into the cloned voice.');
+      setErrorMsg('Tap "Start Live Mic" above and allow microphone access to talk live.');
     }
   };
 
@@ -783,17 +817,7 @@ export function DialerPanel({
     }
     if (autoMicStartedForCallRef.current === activeCall.logId) return;
     autoMicStartedForCallRef.current = activeCall.logId;
-
-    if (navigator.permissions?.query) {
-      void navigator.permissions
-        .query({ name: 'microphone' as PermissionName })
-        .then((status) => {
-          if (status.state === 'granted' && activeCallRef.current?.phase === 'connected') {
-            void startLiveMicSession();
-          }
-        })
-        .catch(() => {});
-    }
+    void startLiveMicSession();
   }, [activeCall]);
 
   const handleToggleMicSpeak = async () => {
