@@ -2,10 +2,21 @@ import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Modality, Type, type LiveServerMessage } from '@google/genai';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  clearTwilioStreamAudio,
+  mulawBufferToWav,
+  mulawToPcm16Buffer,
+  pcm16BufferToWav,
+  pcm16ToMulaw,
+  sendMulawToTwilioStream,
+  wavOrPcmToMulaw8k,
+} from './serverAudio.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,6 +36,16 @@ const ai = new GoogleGenAI({
 });
 
 const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY || '',
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const liveAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || '',
   apiVersion: 'v1beta',
   httpOptions: {
@@ -54,6 +75,7 @@ const tokenCache = new Map<string, CachedToken>();
 interface AudioClip {
   buffer: Buffer;
   mimeType: string;
+  mulawBuffer?: Buffer;
   createdAt: number;
 }
 
@@ -69,10 +91,10 @@ function pruneClips() {
   }
 }
 
-function storeClip(buffer: Buffer, mimeType: string): string {
+function storeClip(buffer: Buffer, mimeType: string, mulawBuffer?: Buffer): string {
   pruneClips();
   const clipId = crypto.randomBytes(12).toString('hex');
-  clipStore.set(clipId, { buffer, mimeType, createdAt: Date.now() });
+  clipStore.set(clipId, { buffer, mimeType, mulawBuffer, createdAt: Date.now() });
   return clipId;
 }
 
@@ -102,6 +124,11 @@ interface CallStatusEvent {
   provider?: string;
 }
 
+interface PendingClipRef {
+  clipId: string;
+  metaToken?: string;
+}
+
 interface LiveCallRecord {
   status: 'ringing' | 'active' | 'completed' | 'failed';
   provider: 'telnyx' | 'twilio' | 'local-preview';
@@ -109,9 +136,31 @@ interface LiveCallRecord {
   fromPhone: string;
   toPhone: string;
   pendingClipIds: string[];
+  pendingClipTokens?: Record<string, string>;
   pendingOpeningAudioUrl?: string;
   declined?: boolean;
   updatedAt: number;
+}
+
+function queuePendingClip(rec: LiveCallRecord, clipId: string, metaToken?: string) {
+  if (!clipId) return;
+  if (!rec.pendingClipIds.includes(clipId)) {
+    rec.pendingClipIds.push(clipId);
+  }
+  if (metaToken) {
+    rec.pendingClipTokens = rec.pendingClipTokens || {};
+    rec.pendingClipTokens[clipId] = metaToken;
+  }
+}
+
+function shiftPendingClip(rec: LiveCallRecord): PendingClipRef | null {
+  const clipId = rec.pendingClipIds.shift();
+  if (!clipId) return null;
+  const metaToken = rec.pendingClipTokens?.[clipId];
+  if (rec.pendingClipTokens) {
+    delete rec.pendingClipTokens[clipId];
+  }
+  return { clipId, metaToken };
 }
 
 const liveCallStore = new Map<string, LiveCallRecord>();
@@ -250,6 +299,8 @@ function getProviderStatus(baseUrlOverride?: string) {
     voiceCloneConfigured: hasFish || hasCartesia || hasEleven || hasSelfHosted,
     activeVoiceProvider,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    speechToSpeechAvailable: hasEleven,
+    websocketEnabled: true,
     webhookUrlTelnyx: publicBase ? `${publicBase}/api/webhooks/telnyx/sms` : '/api/webhooks/telnyx/sms',
     webhookUrlTwilio: publicBase ? `${publicBase}/api/webhooks/twilio/sms` : '/api/webhooks/twilio/sms',
     callWebhookUrlTelnyx: publicBase ? `${publicBase}/api/webhooks/telnyx/call` : '/api/webhooks/telnyx/call',
@@ -311,7 +362,7 @@ function isValidPhone(phone: string): boolean {
   return /^\+?\d{6,16}$/.test(phone);
 }
 
-function getBaseUrl(req: Request): string {
+function getBaseUrl(req: { headers: http.IncomingHttpHeaders; protocol?: string }): string {
   if (process.env.PUBLIC_BASE_URL && process.env.PUBLIC_BASE_URL.trim()) {
     return process.env.PUBLIC_BASE_URL.trim().replace(/\/+$/, '');
   }
@@ -328,7 +379,8 @@ function getBaseUrl(req: Request): string {
     !rawHost.startsWith('ais-dev-') &&
     !rawHost.startsWith('ais-pre-');
   if (isPublicCustomHost) {
-    return `${rawProto || 'https'}://${rawHost}`.replace(/\/+$/, '');
+    const scheme = rawProto === 'http' ? 'https' : rawProto || 'https';
+    return `${scheme}://${rawHost}`.replace(/\/+$/, '');
   }
   if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
     return process.env.APP_URL.replace(/\/+$/, '');
@@ -342,7 +394,7 @@ async function synthesizeVoiceClip(params: {
   voiceId?: string;
   stylePrompt?: string;
   baseVoiceName?: string;
-}): Promise<{ buffer: Buffer; mimeType: string; provider: string; estimatedCostCents: number }> {
+}): Promise<{ buffer: Buffer; mimeType: string; mulawBuffer?: Buffer; provider: string; estimatedCostCents: number }> {
   const { text, voiceProvider, voiceId, stylePrompt, baseVoiceName } = params;
   const charCount = text.length;
 
@@ -356,7 +408,8 @@ async function synthesizeVoiceClip(params: {
       body: JSON.stringify({
         text,
         reference_id: voiceId,
-        format: 'mp3',
+        format: 'wav',
+        sample_rate: 24000,
         latency: 'balanced',
       }),
     });
@@ -367,7 +420,8 @@ async function synthesizeVoiceClip(params: {
     const buf = Buffer.from(await resp.arrayBuffer());
     return {
       buffer: buf,
-      mimeType: 'audio/mpeg',
+      mimeType: 'audio/wav',
+      mulawBuffer: wavOrPcmToMulaw8k(buf, 24000),
       provider: 'fish-audio',
       estimatedCostCents: Number(((charCount / 1000) * 1.5).toFixed(3)),
     };
@@ -396,31 +450,37 @@ async function synthesizeVoiceClip(params: {
     return {
       buffer: buf,
       mimeType: 'audio/wav',
+      mulawBuffer: wavOrPcmToMulaw8k(buf, 24000),
       provider: 'cartesia',
       estimatedCostCents: Number(((charCount / 1000) * 4.0).toFixed(3)),
     };
   }
 
   if (voiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY && voiceId) {
-    const resp = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
-      method: 'POST',
-      headers: {
-        'xi-api-key': process.env.ELEVENLABS_API_KEY,
-        'Content-Type': 'application/json',
+    const resp = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=ulaw_8000`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': process.env.ELEVENLABS_API_KEY,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text,
+          model_id: 'eleven_flash_v2_5',
+        }),
       },
-      body: JSON.stringify({
-        text,
-        model_id: 'eleven_flash_v2_5',
-      }),
-    });
+    );
     if (!resp.ok) {
       const errText = await resp.text();
       throw new Error(`ElevenLabs TTS failed (${resp.status}): ${errText}`);
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
+    const mulawBuf = Buffer.from(await resp.arrayBuffer());
+    const wavBuf = pcm16BufferToWav(mulawToPcm16Buffer(mulawBuf), 8000);
     return {
-      buffer: buf,
-      mimeType: 'audio/mpeg',
+      buffer: wavBuf,
+      mimeType: 'audio/wav',
+      mulawBuffer: mulawBuf,
       provider: 'elevenlabs',
       estimatedCostCents: Number(((charCount / 1000) * 15.0).toFixed(3)),
     };
@@ -508,6 +568,7 @@ async function synthesizeVoiceClip(params: {
   return {
     buffer: wavBuffer,
     mimeType: 'audio/wav',
+    mulawBuffer: wavOrPcmToMulaw8k(wavBuffer, 24000),
     provider: 'gemini-voice-design',
     estimatedCostCents: Number(((charCount / 1000) * 0.5).toFixed(3)),
   };
@@ -611,9 +672,528 @@ function ensurePlayableWavBuffer(buf: Buffer): Buffer {
   return Buffer.concat([header, buf]);
 }
 
-function buildAudioUrl(baseUrl: string, clipId: string, mimeType: string): string {
+interface SpeechClipMeta {
+  text: string;
+  voiceProvider: string;
+  voiceId?: string;
+  stylePrompt?: string;
+  baseVoiceName?: string;
+}
+
+function getClipSigningKey(): string {
+  return (
+    process.env.TWILIO_AUTH_TOKEN ||
+    process.env.GEMINI_API_KEY ||
+    firebaseConfig.apiKey ||
+    'relaytone-stateless-clip-key'
+  );
+}
+
+function signClipMeta(meta: SpeechClipMeta): string {
+  try {
+    const cleanMeta: SpeechClipMeta = {
+      text: meta.text.slice(0, 600),
+      voiceProvider: meta.voiceProvider || 'gemini-voice-design',
+      ...(meta.voiceId ? { voiceId: meta.voiceId } : {}),
+      ...(meta.stylePrompt ? { stylePrompt: meta.stylePrompt.slice(0, 260) } : {}),
+      ...(meta.baseVoiceName ? { baseVoiceName: meta.baseVoiceName } : {}),
+    };
+    const payloadB64 = Buffer.from(JSON.stringify(cleanMeta), 'utf8').toString('base64url');
+    if (payloadB64.length > 1100) return '';
+    const sig = crypto
+      .createHmac('sha256', getClipSigningKey())
+      .update(payloadB64)
+      .digest('base64url')
+      .slice(0, 16);
+    return `${payloadB64}.${sig}`;
+  } catch {
+    return '';
+  }
+}
+
+function verifySignedClipMeta(token: string): SpeechClipMeta | null {
+  try {
+    const dot = token.indexOf('.');
+    if (dot <= 0) return null;
+    const payloadB64 = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expected = crypto
+      .createHmac('sha256', getClipSigningKey())
+      .update(payloadB64)
+      .digest('base64url')
+      .slice(0, 16);
+    if (sig.length !== expected.length) return null;
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SpeechClipMeta;
+    if (!parsed?.text || typeof parsed.text !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildAudioUrl(
+  baseUrl: string,
+  clipId: string,
+  mimeType: string,
+  metaToken?: string,
+): string {
   const ext = mimeType === 'audio/mpeg' ? '.mp3' : '.wav';
-  return `${baseUrl}/api/audio/${clipId}${ext}`;
+  const query = metaToken ? `?t=${encodeURIComponent(metaToken)}` : '';
+  return `${baseUrl}/api/audio/${clipId}${ext}${query}`;
+}
+
+interface TwilioLiveStream {
+  callSid: string;
+  streamSid: string;
+  ws: WebSocket;
+  openingClipId?: string;
+  bidirectional: boolean;
+}
+
+interface BrowserLiveSession {
+  callSid: string;
+  baseUrl: string;
+  ws: WebSocket;
+  engine: 'streaming-stt-tts' | 'speech-to-speech';
+  voiceProvider: string;
+  voiceId: string;
+  stylePrompt: string;
+  baseVoiceName: string;
+  mode: 'pstn' | 'local-preview';
+  monitorSelf: boolean;
+  geminiSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null;
+  geminiConnecting: boolean;
+  pendingPcmQueue: string[];
+  pendingRawPcmChunks: Buffer[];
+  pendingRawPcmBytes: number;
+  pendingTextBuffer: string;
+  latestInterimText: string;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  sentNotice: boolean;
+  closed: boolean;
+}
+
+const twilioLiveStreams = new Map<string, TwilioLiveStream>();
+const browserLiveSessions = new Map<string, BrowserLiveSession>();
+
+function emitMulawChunkToTargets(params: {
+  callSid: string;
+  mulawChunk: Buffer;
+  browserWs?: WebSocket | null;
+  sendPreviewToBrowser: boolean;
+}): boolean {
+  const { callSid, mulawChunk, browserWs, sendPreviewToBrowser } = params;
+  if (mulawChunk.length === 0) return false;
+
+  let sentToTwilio = false;
+  const twilioStream = callSid ? twilioLiveStreams.get(callSid) : undefined;
+  if (
+    twilioStream &&
+    twilioStream.bidirectional &&
+    twilioStream.streamSid &&
+    twilioStream.ws.readyState === twilioStream.ws.OPEN
+  ) {
+    sendMulawToTwilioStream(twilioStream.ws, twilioStream.streamSid, mulawChunk);
+    sentToTwilio = true;
+  }
+
+  const targetBrowserWs =
+    browserWs || (callSid ? browserLiveSessions.get(callSid)?.ws : undefined);
+  if (
+    sendPreviewToBrowser &&
+    targetBrowserWs &&
+    targetBrowserWs.readyState === targetBrowserWs.OPEN
+  ) {
+    targetBrowserWs.send(
+      JSON.stringify({
+        type: 'preview_audio',
+        mulawBase64: mulawChunk.toString('base64'),
+      }),
+    );
+  }
+  return sentToTwilio;
+}
+
+async function deliverMulawFallbackIfNeeded(params: {
+  callSid: string;
+  sentToTwilio: boolean;
+  mulawChunks: Buffer[];
+  baseUrl?: string;
+  metaToken?: string;
+}) {
+  const { callSid, sentToTwilio, mulawChunks, baseUrl, metaToken } = params;
+  if (sentToTwilio || !callSid.startsWith('CA') || !baseUrl || mulawChunks.length === 0) return;
+  const fullMulaw = Buffer.concat(mulawChunks);
+  if (fullMulaw.length === 0) return;
+  const wavBuf = mulawBufferToWav(fullMulaw);
+  const clipId = storeClip(wavBuf, 'audio/wav', fullMulaw);
+  const audioUrl = buildAudioUrl(baseUrl, clipId, 'audio/wav', metaToken);
+  await pushAudioToLiveCall({ providerCallId: callSid, clipId, audioUrl, baseUrl, metaToken });
+}
+
+async function streamTextToCallAndBrowser(params: {
+  text: string;
+  voiceProvider: string;
+  voiceId?: string;
+  stylePrompt?: string;
+  baseVoiceName?: string;
+  callSid: string;
+  baseUrl?: string;
+  browserWs?: WebSocket | null;
+  sendPreviewToBrowser: boolean;
+}): Promise<{ provider: string; estimatedCostCents: number }> {
+  const { text, voiceProvider, voiceId, stylePrompt, baseVoiceName, callSid, baseUrl, browserWs, sendPreviewToBrowser } = params;
+  const cleanText = text.trim();
+  if (!cleanText) return { provider: voiceProvider, estimatedCostCents: 0 };
+  const charCount = cleanText.length;
+  const metaToken = signClipMeta({
+    text: cleanText,
+    voiceProvider,
+    voiceId,
+    stylePrompt,
+    baseVoiceName,
+  });
+
+  // 1. Cartesia Sonic raw 8kHz mu-law streaming (~90ms first chunk)
+  if (voiceProvider === 'cartesia' && process.env.CARTESIA_API_KEY && voiceId) {
+    const resp = await fetch('https://api.cartesia.ai/tts/bytes', {
+      method: 'POST',
+      headers: {
+        'X-API-Key': process.env.CARTESIA_API_KEY,
+        'Cartesia-Version': '2024-11-13',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model_id: 'sonic-2',
+        transcript: cleanText,
+        voice: { mode: 'id', id: voiceId },
+        output_format: { container: 'raw', encoding: 'pcm_mulaw', sample_rate: 8000 },
+      }),
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`Cartesia stream failed (${resp.status})`);
+    }
+    const reader = resp.body.getReader();
+    const collectedMulaw: Buffer[] = [];
+    let sentToTwilio = false;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const chunk = Buffer.from(value);
+        const streamed = emitMulawChunkToTargets({
+          callSid,
+          mulawChunk: chunk,
+          browserWs,
+          sendPreviewToBrowser,
+        });
+        if (streamed) sentToTwilio = true;
+        else if (callSid.startsWith('CA')) collectedMulaw.push(chunk);
+      }
+    }
+    await deliverMulawFallbackIfNeeded({ callSid, sentToTwilio, mulawChunks: collectedMulaw, baseUrl, metaToken });
+    return { provider: 'cartesia', estimatedCostCents: Number(((charCount / 1000) * 4.0).toFixed(3)) };
+  }
+
+  // 2. ElevenLabs streaming 8kHz mu-law
+  if (voiceProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY && voiceId) {
+    const resp = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=ulaw_8000`,
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': process.env.ELEVENLABS_API_KEY,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          text: cleanText,
+          model_id: 'eleven_flash_v2_5',
+        }),
+      },
+    );
+    if (!resp.ok || !resp.body) {
+      throw new Error(`ElevenLabs stream failed (${resp.status})`);
+    }
+    const reader = resp.body.getReader();
+    const collectedMulaw: Buffer[] = [];
+    let sentToTwilio = false;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        const chunk = Buffer.from(value);
+        const streamed = emitMulawChunkToTargets({
+          callSid,
+          mulawChunk: chunk,
+          browserWs,
+          sendPreviewToBrowser,
+        });
+        if (streamed) sentToTwilio = true;
+        else if (callSid.startsWith('CA')) collectedMulaw.push(chunk);
+      }
+    }
+    await deliverMulawFallbackIfNeeded({ callSid, sentToTwilio, mulawChunks: collectedMulaw, baseUrl, metaToken });
+    return { provider: 'elevenlabs', estimatedCostCents: Number(((charCount / 1000) * 15.0).toFixed(3)) };
+  }
+
+  // 3. Fish Audio streaming 8kHz PCM16 -> mu-law
+  if (voiceProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY && voiceId) {
+    const resp = await fetch('https://api.fish.audio/v1/tts', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        text: cleanText,
+        reference_id: voiceId,
+        format: 'pcm',
+        sample_rate: 8000,
+        latency: 'balanced',
+      }),
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`Fish Audio stream failed (${resp.status})`);
+    }
+    const reader = resp.body.getReader();
+    let leftover = Buffer.alloc(0);
+    const collectedMulaw: Buffer[] = [];
+    let sentToTwilio = false;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const combined = leftover.length > 0 ? Buffer.concat([leftover, Buffer.from(value)]) : Buffer.from(value);
+      const evenLen = combined.length - (combined.length % 2);
+      leftover = combined.subarray(evenLen);
+      if (evenLen > 0) {
+        const sampleCount = evenLen / 2;
+        const int16 = new Int16Array(sampleCount);
+        for (let i = 0; i < sampleCount; i++) {
+          int16[i] = combined.readInt16LE(i * 2);
+        }
+        const mulawChunk = pcm16ToMulaw(int16);
+        const streamed = emitMulawChunkToTargets({
+          callSid,
+          mulawChunk,
+          browserWs,
+          sendPreviewToBrowser,
+        });
+        if (streamed) sentToTwilio = true;
+        else if (callSid.startsWith('CA')) collectedMulaw.push(mulawChunk);
+      }
+    }
+    await deliverMulawFallbackIfNeeded({ callSid, sentToTwilio, mulawChunks: collectedMulaw, baseUrl, metaToken });
+    return { provider: 'fish-audio', estimatedCostCents: Number(((charCount / 1000) * 1.5).toFixed(3)) };
+  }
+
+  // 4. Gemini TTS (or self-hosted) unary -> 8kHz mu-law (+ TwiML fallback if WS inactive)
+  const clip = await synthesizeVoiceClip({
+    text: cleanText,
+    voiceProvider,
+    voiceId,
+    stylePrompt,
+    baseVoiceName,
+  });
+  const mulawBuf = clip.mulawBuffer || wavOrPcmToMulaw8k(clip.buffer, 24000);
+  const streamed = emitMulawChunkToTargets({
+    callSid,
+    mulawChunk: mulawBuf,
+    browserWs,
+    sendPreviewToBrowser,
+  });
+  if (!streamed && callSid.startsWith('CA') && baseUrl) {
+    const clipId = storeClip(clip.buffer, clip.mimeType, mulawBuf);
+    const audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType, metaToken);
+    await pushAudioToLiveCall({ providerCallId: callSid, clipId, audioUrl, baseUrl, metaToken });
+  }
+  return { provider: clip.provider, estimatedCostCents: clip.estimatedCostCents };
+}
+
+async function streamElevenLabsSpeechToSpeech(params: {
+  wavBuffer: Buffer;
+  voiceId: string;
+  callSid: string;
+  baseUrl?: string;
+  browserWs?: WebSocket | null;
+  sendPreviewToBrowser: boolean;
+}): Promise<{ estimatedCostCents: number }> {
+  const { wavBuffer, voiceId, callSid, baseUrl, browserWs, sendPreviewToBrowser } = params;
+  const form = new FormData();
+  form.append('audio', new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' }), 'utterance.wav');
+  form.append('model_id', 'eleven_multilingual_sts_v2');
+  form.append('voice_settings', JSON.stringify({ stability: 0.5, similarity_boost: 0.78 }));
+
+  const resp = await fetch(
+    `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=ulaw_8000`,
+    {
+      method: 'POST',
+      headers: {
+        'xi-api-key': process.env.ELEVENLABS_API_KEY || '',
+      },
+      body: form,
+    },
+  );
+  if (!resp.ok || !resp.body) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`ElevenLabs Speech-to-Speech failed (${resp.status}): ${errText}`);
+  }
+  const reader = resp.body.getReader();
+  const collectedMulaw: Buffer[] = [];
+  let sentToTwilio = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength > 0) {
+      const chunk = Buffer.from(value);
+      const streamed = emitMulawChunkToTargets({
+        callSid,
+        mulawChunk: chunk,
+        browserWs,
+        sendPreviewToBrowser,
+      });
+      if (streamed) sentToTwilio = true;
+      else if (callSid.startsWith('CA')) collectedMulaw.push(chunk);
+    }
+  }
+  await deliverMulawFallbackIfNeeded({ callSid, sentToTwilio, mulawChunks: collectedMulaw, baseUrl });
+  const approxSec = Math.max(1, wavBuffer.length / 32000);
+  return { estimatedCostCents: Number((approxSec * 0.35).toFixed(3)) };
+}
+
+async function fetchTwilioCallNotifications(
+  sid: string,
+  authToken: string,
+  callSid: string,
+): Promise<string> {
+  try {
+    const r = await fetch(
+      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(callSid)}/Notifications.json?PageSize=3`,
+      {
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+        },
+      },
+    );
+    if (!r.ok) return '';
+    const data = (await r.json()) as {
+      notifications?: Array<{ error_code?: string; message_text?: string; log?: string }>;
+    };
+    const errs = (data.notifications || []).filter((n) => n.error_code);
+    if (errs.length === 0) return '';
+    const first = errs[0];
+    let cleanText = first.message_text || '';
+    if (cleanText.includes('Msg=')) {
+      try {
+        const parsed = new URLSearchParams(cleanText);
+        cleanText = parsed.get('Msg') || cleanText;
+      } catch {
+        // keep raw
+      }
+    }
+    return `Twilio ${first.error_code}${cleanText ? `: ${cleanText.slice(0, 140)}` : ''}`;
+  } catch {
+    return '';
+  }
+}
+
+async function fetchTwilioCallState(
+  sid: string,
+  authToken: string,
+  callSid: string,
+  includeNotifications = false,
+): Promise<{
+  found: boolean;
+  mappedStatus: LiveCallRecord['status'];
+  rawStatus: string;
+  durationSec: number;
+  notificationSummary?: string;
+}> {
+  const r = await fetch(
+    `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(callSid)}.json`,
+    {
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+      },
+    },
+  );
+  if (r.status === 404) {
+    const notificationSummary = includeNotifications
+      ? await fetchTwilioCallNotifications(sid, authToken, callSid)
+      : '';
+    return {
+      found: false,
+      mappedStatus: 'completed',
+      rawStatus: 'not-found',
+      durationSec: 0,
+      notificationSummary,
+    };
+  }
+  if (!r.ok) {
+    return {
+      found: r.status >= 500,
+      mappedStatus: r.status >= 500 ? 'active' : 'completed',
+      rawStatus: `http-${r.status}`,
+      durationSec: 0,
+    };
+  }
+  const data = (await r.json()) as { status?: string; duration?: string };
+  const raw = (data.status || '').toLowerCase();
+  const mapped: LiveCallRecord['status'] =
+    raw === 'in-progress'
+      ? 'active'
+      : raw === 'completed'
+        ? 'completed'
+        : raw === 'busy' || raw === 'no-answer' || raw === 'failed' || raw === 'canceled'
+          ? 'failed'
+          : 'ringing';
+  const notificationSummary =
+    includeNotifications && (mapped === 'completed' || mapped === 'failed')
+      ? await fetchTwilioCallNotifications(sid, authToken, callSid)
+      : '';
+  return {
+    found: true,
+    mappedStatus: mapped,
+    rawStatus: raw,
+    durationSec: Number(data.duration || 0) || 0,
+    notificationSummary,
+  };
+}
+
+function notifyBrowserCallEnded(
+  callSid: string,
+  status: 'completed' | 'failed',
+  rawStatus: string,
+  message: string,
+  provider: 'twilio' | 'telnyx' | 'local-preview' = 'twilio',
+) {
+  const rec = liveCallStore.get(callSid);
+  if (rec) {
+    rec.status = status;
+    rec.updatedAt = Date.now();
+  }
+  broadcastCallStatus({ providerCallId: callSid, status, rawStatus, provider });
+  const browserSession = browserLiveSessions.get(callSid);
+  if (browserSession && !browserSession.closed && browserSession.ws.readyState === browserSession.ws.OPEN) {
+    browserSession.ws.send(
+      JSON.stringify({
+        type: 'call_ended',
+        status,
+        rawStatus,
+        message,
+      }),
+    );
+  }
 }
 
 async function pushAudioToLiveCall(params: {
@@ -621,9 +1201,26 @@ async function pushAudioToLiveCall(params: {
   clipId: string;
   audioUrl: string;
   baseUrl: string;
+  metaToken?: string;
 }): Promise<void> {
-  const { providerCallId, clipId, audioUrl, baseUrl } = params;
+  const { providerCallId, clipId, audioUrl, baseUrl, metaToken } = params;
   if (!providerCallId || providerCallId === 'local') return;
+
+  // Prefer active bidirectional Twilio Media Stream when connected (no <Play> interruption!)
+  const activeStream = twilioLiveStreams.get(providerCallId);
+  if (
+    activeStream &&
+    activeStream.bidirectional &&
+    activeStream.streamSid &&
+    activeStream.ws.readyState === activeStream.ws.OPEN
+  ) {
+    const clip = clipStore.get(clipId);
+    if (clip) {
+      const mulaw = clip.mulawBuffer || wavOrPcmToMulaw8k(clip.buffer, 24000);
+      sendMulawToTwilioStream(activeStream.ws, activeStream.streamSid, mulaw);
+      return;
+    }
+  }
 
   const liveRec = liveCallStore.get(providerCallId);
   const hasTwilioCreds = Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN);
@@ -631,7 +1228,9 @@ async function pushAudioToLiveCall(params: {
 
   if (isTwilio && hasTwilioCreds) {
     if (liveRec) {
-      liveRec.status = 'active';
+      if (liveRec.status === 'completed' || liveRec.status === 'failed') {
+        throw new Error(`Call already ended (${liveRec.status}).`);
+      }
       liveRec.updatedAt = Date.now();
     } else {
       pruneLiveCalls();
@@ -647,22 +1246,79 @@ async function pushAudioToLiveCall(params: {
     }
     const sid = process.env.TWILIO_ACCOUNT_SID!;
     const authToken = process.env.TWILIO_AUTH_TOKEN!;
-    const twilioResp = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(providerCallId)}.json`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
+    const twimlTargetUrl = metaToken
+      ? `${baseUrl}/api/twilio/twiml/${clipId}?t=${encodeURIComponent(metaToken)}`
+      : `${baseUrl}/api/twilio/twiml/${clipId}`;
+
+    const sendTwilioUpdate = () =>
+      fetch(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(providerCallId)}.json`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: new URLSearchParams({
+            Url: twimlTargetUrl,
+            Method: 'POST',
+          }),
         },
-        body: new URLSearchParams({
-          Url: `${baseUrl}/api/twilio/twiml/${clipId}`,
-          Method: 'POST',
-        }),
-      },
-    );
+      );
+
+    let twilioResp = await sendTwilioUpdate();
     if (!twilioResp.ok) {
       const errText = await twilioResp.text();
+      if (twilioResp.status === 404 || twilioResp.status === 400) {
+        let state = await fetchTwilioCallState(sid, authToken, providerCallId, true).catch(() => ({
+          found: false,
+          mappedStatus: 'completed' as const,
+          rawStatus: 'not-found',
+          durationSec: 0,
+          notificationSummary: '',
+        }));
+        if (state.found && state.mappedStatus === 'ringing') {
+          const rec = liveCallStore.get(providerCallId);
+          if (rec) queuePendingClip(rec, clipId, metaToken);
+          return;
+        }
+        for (const delayMs of [600, 1200]) {
+          if (!state.found || state.mappedStatus !== 'active') break;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          twilioResp = await sendTwilioUpdate();
+          if (twilioResp.ok) return;
+          state = await fetchTwilioCallState(sid, authToken, providerCallId, true).catch(() => state);
+        }
+        if (state.found && state.mappedStatus === 'active') {
+          const rec = liveCallStore.get(providerCallId);
+          if (rec) queuePendingClip(rec, clipId, metaToken);
+          const browserSession = browserLiveSessions.get(providerCallId);
+          if (
+            browserSession &&
+            !browserSession.closed &&
+            browserSession.ws.readyState === browserSession.ws.OPEN
+          ) {
+            browserSession.ws.send(
+              JSON.stringify({
+                type: 'engine_notice',
+                message:
+                  'Phone audio channel is connecting — if using a Twilio Trial account, press any key on the phone to connect audio.',
+              }),
+            );
+          }
+          return;
+        }
+        const terminalStatus = state.mappedStatus === 'failed' ? 'failed' : 'completed';
+        const baseMsg =
+          !state.found || state.rawStatus === 'not-found'
+            ? 'The phone call has already ended on Twilio.'
+            : `Call ended on Twilio (${state.rawStatus}${state.durationSec ? ` after ${state.durationSec}s` : ''}).`;
+        const friendlyMsg = state.notificationSummary
+          ? `${baseMsg} (${state.notificationSummary})`
+          : baseMsg;
+        notifyBrowserCallEnded(providerCallId, terminalStatus, state.rawStatus, friendlyMsg, 'twilio');
+        throw new Error(friendlyMsg);
+      }
       throw new Error(`Twilio live playback failed (${twilioResp.status}): ${errText}`);
     }
     return;
@@ -682,6 +1338,15 @@ async function pushAudioToLiveCall(params: {
     );
     if (!playResp.ok) {
       const errText = await playResp.text();
+      if (playResp.status === 404 || playResp.status === 422) {
+        notifyBrowserCallEnded(
+          providerCallId,
+          'completed',
+          'carrier-ended',
+          'The phone call has already ended on Telnyx.',
+          'telnyx',
+        );
+      }
       throw new Error(`Telnyx live playback failed: ${errText}`);
     }
   }
@@ -708,13 +1373,37 @@ async function startServer() {
     });
   });
 
-  app.get('/api/audio/:clipId', (req, res) => {
+  app.get('/api/audio/:clipId', async (req, res) => {
     const cleanId = req.params.clipId.replace(/\.(wav|mp3)$/i, '');
     if (!/^[a-f0-9]{16,40}$/.test(cleanId)) {
       res.status(400).json({ error: 'Invalid clip identifier.' });
       return;
     }
-    const clip = clipStore.get(cleanId);
+    let clip = clipStore.get(cleanId);
+    if (!clip && typeof req.query.t === 'string' && req.query.t) {
+      const meta = verifySignedClipMeta(req.query.t);
+      if (meta) {
+        try {
+          const regenerated = await synthesizeVoiceClip({
+            text: meta.text,
+            voiceProvider: meta.voiceProvider,
+            voiceId: meta.voiceId,
+            stylePrompt: meta.stylePrompt,
+            baseVoiceName: meta.baseVoiceName,
+          });
+          const hydrated = {
+            buffer: regenerated.buffer,
+            mimeType: regenerated.mimeType,
+            mulawBuffer: regenerated.mulawBuffer,
+            createdAt: Date.now(),
+          };
+          clipStore.set(cleanId, hydrated);
+          clip = hydrated;
+        } catch (err) {
+          console.warn('Cross-instance clip hydration failed:', err instanceof Error ? err.message : err);
+        }
+      }
+    }
     if (!clip) {
       res.status(404).json({ error: 'Audio clip expired or not found.' });
       return;
@@ -724,6 +1413,116 @@ async function startServer() {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
     res.send(clip.buffer);
+  });
+
+  app.all('/api/twilio/stream-twiml/:clipOrCall', (req, res) => {
+    const rawParam = String(req.params.clipOrCall || 'live').replace(/\.(wav|mp3)$/i, '');
+    const callSid = String(
+      (req.body as Record<string, string>)?.CallSid ||
+        req.query.CallSid ||
+        (rawParam.startsWith('CA') ? rawParam : ''),
+    );
+    const openingClipId = /^[a-f0-9]{16,40}$/.test(rawParam) ? rawParam : '';
+    const openingMetaToken = typeof req.query.t === 'string' ? req.query.t : '';
+    const baseUrl = getBaseUrl(req);
+    const wsBase = baseUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+
+    let rec = callSid ? liveCallStore.get(callSid) : undefined;
+    if (callSid) {
+      if (rec) {
+        if (rec.status === 'ringing') rec.status = 'active';
+        rec.updatedAt = Date.now();
+      } else {
+        pruneLiveCalls();
+        rec = {
+          status: 'active',
+          provider: 'twilio',
+          direction: 'outbound',
+          fromPhone: process.env.TWILIO_FROM_NUMBER || '',
+          toPhone: '',
+          pendingClipIds: [],
+          updatedAt: Date.now(),
+        };
+        liveCallStore.set(callSid, rec);
+      }
+      broadcastCallStatus({
+        providerCallId: callSid,
+        status: 'active',
+        rawStatus: 'stream-connected',
+        provider: 'twilio',
+      });
+    }
+
+    const playTags: string[] = [];
+    if (openingClipId) {
+      const clip = clipStore.get(openingClipId);
+      const openingUrl = buildAudioUrl(
+        baseUrl,
+        openingClipId,
+        clip?.mimeType || 'audio/wav',
+        openingMetaToken || undefined,
+      );
+      playTags.push(`<Play>${escapeXml(openingUrl)}</Play>`);
+    }
+    if (rec?.pendingClipIds?.length) {
+      while (rec.pendingClipIds.length > 0) {
+        const next = shiftPendingClip(rec);
+        if (!next || next.clipId === openingClipId) continue;
+        const clip = clipStore.get(next.clipId);
+        const audioUrl = buildAudioUrl(
+          baseUrl,
+          next.clipId,
+          clip?.mimeType || 'audio/wav',
+          next.metaToken,
+        );
+        playTags.push(`<Play>${escapeXml(audioUrl)}</Play>`);
+      }
+    }
+
+    const paramsXml = [
+      callSid ? `<Parameter name="callSid" value="${escapeXml(callSid)}" />` : '',
+      openingClipId ? `<Parameter name="openingClipId" value="${escapeXml(openingClipId)}" />` : '',
+      '<Parameter name="streamMode" value="unidirectional" />',
+    ]
+      .filter(Boolean)
+      .join('');
+
+    const loopRedirect = callSid
+      ? `<Pause length="30"/><Redirect method="POST">${escapeXml(`${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}`)}</Redirect>`
+      : '<Pause length="30"/>';
+
+    res
+      .status(200)
+      .type('text/xml')
+      .send(
+        `<?xml version="1.0" encoding="UTF-8"?><Response><Start><Stream url="${escapeXml(`${wsBase}/api/twilio/media-stream`)}" statusCallback="${escapeXml(`${baseUrl}/api/twilio/stream-status`)}" statusCallbackMethod="POST">${paramsXml}</Stream></Start>${playTags.join('')}${loopRedirect}</Response>`,
+      );
+  });
+
+  app.all('/api/twilio/stream-status', (req, res) => {
+    const params = {
+      ...(req.query as Record<string, string>),
+      ...(req.body as Record<string, string>),
+    };
+    const { CallSid, StreamEvent, StreamErrorCode, StreamError } = params;
+    if (StreamEvent === 'stream-error' || StreamErrorCode || StreamError) {
+      console.warn(
+        `[Twilio Stream] event=${StreamEvent || 'unknown'} call=${CallSid || ''} code=${StreamErrorCode || ''} error=${StreamError || ''}`,
+      );
+      if (CallSid) {
+        twilioLiveStreams.delete(CallSid);
+        const browserSession = browserLiveSessions.get(CallSid);
+        if (browserSession && !browserSession.closed && browserSession.ws.readyState === browserSession.ws.OPEN) {
+          browserSession.ws.send(
+            JSON.stringify({
+              type: 'engine_notice',
+              message: `Media stream switched to call-loop fallback (${StreamErrorCode || 'WS reset'}) — your speech still delivers.`,
+            }),
+          );
+        }
+      }
+    }
+    res.status(200).type('text/xml').send('<Response></Response>');
   });
 
   app.all('/api/twilio/twiml/:clipId', (req, res) => {
@@ -749,22 +1548,25 @@ async function startServer() {
       }
     }
     const loopRedirect = callSid
-      ? `<Redirect method="POST">${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}</Redirect>`
+      ? `<Pause length="30"/><Redirect method="POST">${escapeXml(`${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}`)}</Redirect>`
       : '<Pause length="30"/>';
 
     if (cleanId === 'live') {
       res
         .status(200)
         .type('text/xml')
-        .send(`<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="2"/>${loopRedirect}</Response>`);
+        .send(`<?xml version="1.0" encoding="UTF-8"?><Response>${loopRedirect}</Response>`);
       return;
     }
     if (!/^[a-f0-9]{16,40}$/.test(cleanId)) {
       res.status(400).type('text/xml').send('<Response><Say>Invalid audio reference.</Say></Response>');
       return;
     }
+    const metaToken = typeof req.query.t === 'string' ? req.query.t : '';
     const clip = clipStore.get(cleanId);
-    const audioUrl = buildAudioUrl(baseUrl, cleanId, clip?.mimeType || 'audio/wav');
+    const audioUrl = escapeXml(
+      buildAudioUrl(baseUrl, cleanId, clip?.mimeType || 'audio/wav', metaToken || undefined),
+    );
     res
       .status(200)
       .type('text/xml')
@@ -783,15 +1585,18 @@ async function startServer() {
       res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
       return;
     }
-    const nextClip = rec?.pendingClipIds.shift();
+    const loopUrl = escapeXml(`${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}`);
+    const nextClip = rec ? shiftPendingClip(rec) : null;
     if (nextClip) {
-      const clip = clipStore.get(nextClip);
-      const audioUrl = buildAudioUrl(baseUrl, nextClip, clip?.mimeType || 'audio/wav');
+      const clip = clipStore.get(nextClip.clipId);
+      const audioUrl = escapeXml(
+        buildAudioUrl(baseUrl, nextClip.clipId, clip?.mimeType || 'audio/wav', nextClip.metaToken),
+      );
       res
         .status(200)
         .type('text/xml')
         .send(
-          `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${audioUrl}</Play><Redirect method="POST">${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}</Redirect></Response>`,
+          `<?xml version="1.0" encoding="UTF-8"?><Response><Play>${audioUrl}</Play><Redirect method="POST">${loopUrl}</Redirect></Response>`,
         );
       return;
     }
@@ -799,7 +1604,7 @@ async function startServer() {
       .status(200)
       .type('text/xml')
       .send(
-        `<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="3"/><Redirect method="POST">${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}</Redirect></Response>`,
+        `<?xml version="1.0" encoding="UTF-8"?><Response><Pause length="30"/><Redirect method="POST">${loopUrl}</Redirect></Response>`,
       );
   });
 
@@ -823,7 +1628,7 @@ async function startServer() {
         .status(200)
         .type('text/xml')
         .send(
-          `<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="POST">${baseUrl}/api/twilio/call-loop/${encodeURIComponent(callSid)}</Redirect></Response>`,
+          `<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="POST">${baseUrl}/api/twilio/stream-twiml/${encodeURIComponent(callSid)}</Redirect></Response>`,
         );
       return;
     }
@@ -1095,20 +1900,29 @@ async function startServer() {
 
       const status = getProviderStatus();
       const baseUrl = getBaseUrl(req);
-      let clip: { buffer: Buffer; mimeType: string; provider: string; estimatedCostCents: number } | null = null;
+      let clip: Awaited<ReturnType<typeof synthesizeVoiceClip>> | null = null;
       let clipId = '';
+      let openingMetaToken = '';
       let audioUrl = '';
 
       if (spokenText) {
+        const chosenVoiceProvider = voiceProvider || status.activeVoiceProvider;
         clip = await synthesizeVoiceClip({
           text: spokenText,
-          voiceProvider: voiceProvider || status.activeVoiceProvider,
+          voiceProvider: chosenVoiceProvider,
           voiceId,
           stylePrompt,
           baseVoiceName,
         });
-        clipId = storeClip(clip.buffer, clip.mimeType);
-        audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType);
+        clipId = storeClip(clip.buffer, clip.mimeType, clip.mulawBuffer);
+        openingMetaToken = signClipMeta({
+          text: spokenText,
+          voiceProvider: chosenVoiceProvider,
+          voiceId,
+          stylePrompt,
+          baseVoiceName,
+        });
+        audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType, openingMetaToken || undefined);
       }
 
       const voiceCostCents = clip?.estimatedCostCents ?? 0;
@@ -1175,7 +1989,10 @@ async function startServer() {
       if (!previewOnly && status.activeTelephonyProvider === 'twilio' && process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
         const sid = process.env.TWILIO_ACCOUNT_SID;
         const authToken = process.env.TWILIO_AUTH_TOKEN;
-        const twimlUrl = `${baseUrl}/api/twilio/twiml/${clipId || 'live'}`;
+        const twimlUrl =
+          clipId && openingMetaToken
+            ? `${baseUrl}/api/twilio/stream-twiml/${clipId}?t=${encodeURIComponent(openingMetaToken)}`
+            : `${baseUrl}/api/twilio/stream-twiml/${clipId || 'live'}`;
         const body = new URLSearchParams({
           To: cleanedPhone,
           From: process.env.TWILIO_FROM_NUMBER || '',
@@ -1260,19 +2077,27 @@ async function startServer() {
         return;
       }
 
+      const selectedVoiceProvider = voiceProvider || getProviderStatus().activeVoiceProvider;
       const clip = await synthesizeVoiceClip({
         text: text.trim(),
-        voiceProvider: voiceProvider || getProviderStatus().activeVoiceProvider,
+        voiceProvider: selectedVoiceProvider,
         voiceId,
         stylePrompt,
         baseVoiceName,
       });
-      const clipId = storeClip(clip.buffer, clip.mimeType);
+      const clipId = storeClip(clip.buffer, clip.mimeType, clip.mulawBuffer);
       const baseUrl = getBaseUrl(req);
-      const audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType);
+      const metaToken = signClipMeta({
+        text: text.trim(),
+        voiceProvider: selectedVoiceProvider,
+        voiceId,
+        stylePrompt,
+        baseVoiceName,
+      });
+      const audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType, metaToken);
 
       try {
-        await pushAudioToLiveCall({ providerCallId, clipId, audioUrl, baseUrl });
+        await pushAudioToLiveCall({ providerCallId, clipId, audioUrl, baseUrl, metaToken });
       } catch (playErr) {
         res.status(422).json({ error: playErr instanceof Error ? playErr.message : 'Live call playback failed.' });
         return;
@@ -1322,19 +2147,27 @@ async function startServer() {
         return;
       }
 
+      const selectedVoiceProvider = voiceProvider || getProviderStatus().activeVoiceProvider;
       const clip = await synthesizeVoiceClip({
         text: transcript,
-        voiceProvider: voiceProvider || getProviderStatus().activeVoiceProvider,
+        voiceProvider: selectedVoiceProvider,
         voiceId,
         stylePrompt,
         baseVoiceName,
       });
-      const clipId = storeClip(clip.buffer, clip.mimeType);
+      const clipId = storeClip(clip.buffer, clip.mimeType, clip.mulawBuffer);
       const baseUrl = getBaseUrl(req);
-      const audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType);
+      const metaToken = signClipMeta({
+        text: transcript,
+        voiceProvider: selectedVoiceProvider,
+        voiceId,
+        stylePrompt,
+        baseVoiceName,
+      });
+      const audioUrl = buildAudioUrl(baseUrl, clipId, clip.mimeType, metaToken);
 
       try {
-        await pushAudioToLiveCall({ providerCallId, clipId, audioUrl, baseUrl });
+        await pushAudioToLiveCall({ providerCallId, clipId, audioUrl, baseUrl, metaToken });
       } catch (playErr) {
         res.status(422).json({ error: playErr instanceof Error ? playErr.message : 'Live call playback failed.' });
         return;
@@ -1363,7 +2196,12 @@ async function startServer() {
         return;
       }
       const cached = liveCallStore.get(providerCallId);
-      if (cached && (cached.status === 'active' || cached.status === 'completed' || cached.status === 'failed')) {
+      const forceLive = req.query.live === '1';
+      if (cached && (cached.status === 'completed' || cached.status === 'failed')) {
+        res.json({ status: cached.status, provider: cached.provider });
+        return;
+      }
+      if (cached && cached.status === 'active' && !forceLive && Date.now() - cached.updatedAt < 2500) {
         res.json({ status: cached.status, provider: cached.provider });
         return;
       }
@@ -1376,38 +2214,32 @@ async function startServer() {
       ) {
         const sid = process.env.TWILIO_ACCOUNT_SID;
         const authToken = process.env.TWILIO_AUTH_TOKEN;
-        const r = await fetch(
-          `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(providerCallId)}.json`,
-          {
-            headers: {
-              Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
-            },
-          },
-        );
-        if (r.ok) {
-          const data = (await r.json()) as { status?: string };
-          const raw = (data.status || '').toLowerCase();
-          const mapped: LiveCallRecord['status'] =
-            raw === 'in-progress'
-              ? 'active'
-              : raw === 'completed'
-                ? 'completed'
-                : raw === 'busy' || raw === 'no-answer' || raw === 'failed' || raw === 'canceled'
-                  ? 'failed'
-                  : 'ringing';
-          if (cached) {
-            cached.status = mapped;
-            cached.updatedAt = Date.now();
-          }
-          res.json({ status: mapped, rawStatus: raw, provider: 'twilio' });
-          return;
+        const state = await fetchTwilioCallState(sid, authToken, providerCallId);
+        if (cached) {
+          cached.status = state.mappedStatus;
+          cached.updatedAt = Date.now();
         }
+        res.json({
+          status: state.mappedStatus,
+          rawStatus: state.rawStatus,
+          duration: state.durationSec,
+          provider: 'twilio',
+        });
+        return;
       }
 
       if ((cached?.provider === 'telnyx' || status.activeTelephonyProvider === 'telnyx') && process.env.TELNYX_API_KEY) {
         const r = await fetch(`https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}`, {
           headers: { Authorization: `Bearer ${process.env.TELNYX_API_KEY}` },
         });
+        if (r.status === 404) {
+          if (cached) {
+            cached.status = 'completed';
+            cached.updatedAt = Date.now();
+          }
+          res.json({ status: 'completed', rawStatus: 'not-found', provider: 'telnyx' });
+          return;
+        }
         if (r.ok) {
           const data = (await r.json()) as { data?: { is_alive?: boolean; state?: string } };
           const state = (data.data?.state || '').toLowerCase();
@@ -1471,42 +2303,71 @@ async function startServer() {
       ) {
         const sid = process.env.TWILIO_ACCOUNT_SID;
         const authToken = process.env.TWILIO_AUTH_TOKEN;
-        const r = await fetch(
-          `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json?Status=ringing&PageSize=5`,
-          {
-            headers: {
-              Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
-            },
-          },
-        ).catch(() => null);
-        if (r?.ok) {
-          const data = (await r.json()) as {
-            calls?: Array<{ sid?: string; from?: string; to?: string; direction?: string }>;
-          };
-          for (const c of data.calls || []) {
-            if (c.sid && c.direction?.includes('inbound')) {
-              const existing = liveCallStore.get(c.sid);
-              if (existing?.declined || existing?.status === 'active') continue;
-              if (!existing) {
-                liveCallStore.set(c.sid, {
-                  status: 'ringing',
-                  provider: 'twilio',
-                  direction: 'inbound',
-                  fromPhone: c.from || 'Unknown caller',
-                  toPhone: c.to || '',
-                  pendingClipIds: [],
-                  updatedAt: Date.now(),
-                });
+        const authHeader = `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`;
+        const [ringRes, activeRes] = await Promise.all([
+          fetch(
+            `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json?Status=ringing&PageSize=5`,
+            { headers: { Authorization: authHeader } },
+          ).catch(() => null),
+          fetch(
+            `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json?Status=in-progress&PageSize=5`,
+            { headers: { Authorization: authHeader } },
+          ).catch(() => null),
+        ]);
+        const nowMs = Date.now();
+        const combinedCalls: Array<{
+          sid?: string;
+          from?: string;
+          to?: string;
+          direction?: string;
+          status?: string;
+          start_time?: string;
+          date_created?: string;
+        }> = [];
+        if (ringRes?.ok) {
+          const d = (await ringRes.json()) as { calls?: typeof combinedCalls };
+          if (d.calls) combinedCalls.push(...d.calls);
+        }
+        if (activeRes?.ok) {
+          const d = (await activeRes.json()) as { calls?: typeof combinedCalls };
+          if (d.calls) {
+            for (const c of d.calls) {
+              // Inbound calls holding in /api/twilio/inbound-wait (<Pause>) show status=in-progress on Twilio
+              const createdMs = c.date_created ? Date.parse(c.date_created) : 0;
+              if (createdMs && nowMs - createdMs <= 35_000) {
+                combinedCalls.push(c);
               }
-              pending.push({
-                id: c.sid,
-                providerCallId: c.sid,
+            }
+          }
+        }
+        const seen = new Set<string>();
+        for (const c of combinedCalls) {
+          if (!c.sid || seen.has(c.sid)) continue;
+          seen.add(c.sid);
+          if (c.direction?.includes('inbound')) {
+            const existing = liveCallStore.get(c.sid);
+            if (existing?.declined || existing?.status === 'active' || existing?.status === 'completed') {
+              continue;
+            }
+            if (!existing) {
+              liveCallStore.set(c.sid, {
+                status: 'ringing',
+                provider: 'twilio',
+                direction: 'inbound',
                 fromPhone: c.from || 'Unknown caller',
                 toPhone: c.to || '',
-                provider: 'twilio',
-                receivedAt: new Date().toISOString(),
+                pendingClipIds: [],
+                updatedAt: Date.now(),
               });
             }
+            pending.push({
+              id: c.sid,
+              providerCallId: c.sid,
+              fromPhone: c.from || 'Unknown caller',
+              toPhone: c.to || '',
+              provider: 'twilio',
+              receivedAt: new Date().toISOString(),
+            });
           }
         }
       }
@@ -1545,7 +2406,7 @@ async function startServer() {
       ) {
         const sid = process.env.TWILIO_ACCOUNT_SID;
         const authToken = process.env.TWILIO_AUTH_TOKEN;
-        await fetch(
+        const ansResp = await fetch(
           `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(providerCallId)}.json`,
           {
             method: 'POST',
@@ -1554,11 +2415,20 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: new URLSearchParams({
-              Url: `${baseUrl}/api/twilio/call-loop/${encodeURIComponent(providerCallId)}`,
+              Url: `${baseUrl}/api/twilio/stream-twiml/${encodeURIComponent(providerCallId)}`,
               Method: 'POST',
             }),
           },
-        ).catch(() => {});
+        );
+        if (!ansResp.ok) {
+          if (rec) {
+            rec.status = 'completed';
+            rec.updatedAt = Date.now();
+          }
+          broadcastCallStatus({ providerCallId, status: 'completed', rawStatus: 'caller-hung-up', provider: 'twilio' });
+          res.status(410).json({ error: 'Caller hung up before the call could be answered.' });
+          return;
+        }
       } else if (rec?.provider === 'telnyx' && process.env.TELNYX_API_KEY) {
         const ansResp = await fetch(
           `https://api.telnyx.com/v2/calls/${encodeURIComponent(providerCallId)}/actions/answer`,
@@ -1667,6 +2537,15 @@ async function startServer() {
       if (rec) {
         rec.status = 'completed';
         rec.updatedAt = Date.now();
+      }
+      const activeStream = twilioLiveStreams.get(providerCallId);
+      if (activeStream) {
+        twilioLiveStreams.delete(providerCallId);
+        try {
+          activeStream.ws.close();
+        } catch {
+          // ignore
+        }
       }
       if (providerCallId && providerCallId !== 'local') {
         if ((rec?.provider === 'twilio' || providerCallId.startsWith('CA')) && process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
@@ -2085,7 +2964,562 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT) || 3000;
-  app.listen(port, '0.0.0.0', () => {
+  const server = http.createServer(app);
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', 'http://localhost');
+      if (reqUrl.pathname === '/api/twilio/media-stream' || reqUrl.pathname === '/api/calls/live-ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', async (ws, request) => {
+    const reqUrl = new URL(request.url || '/', 'http://localhost');
+
+    // 1. Twilio Media Streams Bidirectional WebSocket
+    if (reqUrl.pathname === '/api/twilio/media-stream') {
+      let currentCallSid = '';
+      let currentStreamSid = '';
+      const twilioPingTimer = setInterval(() => {
+        if (ws.readyState === ws.OPEN) {
+          try {
+            ws.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, 15_000);
+
+      ws.on('message', (rawData) => {
+        try {
+          const msg = JSON.parse(rawData.toString()) as {
+            event?: string;
+            start?: {
+              streamSid?: string;
+              callSid?: string;
+              customParameters?: Record<string, string>;
+            };
+            media?: { payload?: string };
+          };
+
+          if (msg.event === 'start' && msg.start) {
+            currentStreamSid = msg.start.streamSid || '';
+            currentCallSid = msg.start.customParameters?.callSid || msg.start.callSid || '';
+            const openingClipId = msg.start.customParameters?.openingClipId || '';
+            const bidirectional = msg.start.customParameters?.streamMode === 'bidirectional';
+
+            if (currentCallSid) {
+              twilioLiveStreams.set(currentCallSid, {
+                callSid: currentCallSid,
+                streamSid: currentStreamSid,
+                ws,
+                openingClipId,
+                bidirectional,
+              });
+              const rec = liveCallStore.get(currentCallSid);
+              if (rec) {
+                rec.status = 'active';
+                rec.updatedAt = Date.now();
+              }
+              broadcastCallStatus({
+                providerCallId: currentCallSid,
+                status: 'active',
+                rawStatus: 'media-stream-started',
+                provider: 'twilio',
+              });
+
+              const browserSession = browserLiveSessions.get(currentCallSid);
+              if (browserSession && !browserSession.closed && browserSession.ws.readyState === browserSession.ws.OPEN) {
+                browserSession.ws.send(
+                  JSON.stringify({ type: 'twilio_stream_status', connected: true }),
+                );
+              }
+
+              if (bidirectional) {
+                const clipsToPlay: string[] = [];
+                if (openingClipId) clipsToPlay.push(openingClipId);
+                if (rec?.pendingClipIds?.length) {
+                  while (rec.pendingClipIds.length > 0) {
+                    const next = shiftPendingClip(rec);
+                    if (next && !clipsToPlay.includes(next.clipId)) clipsToPlay.push(next.clipId);
+                  }
+                }
+                for (const cid of clipsToPlay) {
+                  const clip = clipStore.get(cid);
+                  if (clip) {
+                    const mulaw = clip.mulawBuffer || wavOrPcmToMulaw8k(clip.buffer, 24000);
+                    sendMulawToTwilioStream(ws, currentStreamSid, mulaw);
+                  }
+                }
+              }
+            }
+          } else if (msg.event === 'media' && msg.media?.payload && currentCallSid) {
+            const browserSession = browserLiveSessions.get(currentCallSid);
+            if (browserSession && browserSession.ws.readyState === browserSession.ws.OPEN) {
+              browserSession.ws.send(
+                JSON.stringify({
+                  type: 'caller_audio',
+                  mulawBase64: msg.media.payload,
+                }),
+              );
+            }
+          } else if (msg.event === 'stop') {
+            if (currentCallSid && twilioLiveStreams.get(currentCallSid)?.ws === ws) {
+              twilioLiveStreams.delete(currentCallSid);
+            }
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      });
+
+      ws.on('close', () => {
+        clearInterval(twilioPingTimer);
+        if (currentCallSid && twilioLiveStreams.get(currentCallSid)?.ws === ws) {
+          twilioLiveStreams.delete(currentCallSid);
+        }
+      });
+      return;
+    }
+
+    // 2. Browser Live Voice WebSocket (Option 1A: Streaming STT->TTS, Option 1B: Direct S2S)
+    if (reqUrl.pathname === '/api/calls/live-ws') {
+      const token = reqUrl.searchParams.get('token') || '';
+      const user = await verifyFirebaseToken(token);
+      if (!user || !user.emailVerified) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: 'error', message: 'Valid verified Firebase session required.' }));
+          ws.close(1008, 'Unauthorized');
+        }
+        return;
+      }
+
+      const callSid = reqUrl.searchParams.get('callSid') || 'local';
+      const baseUrl = getBaseUrl(request);
+      const initialEngine =
+        reqUrl.searchParams.get('engine') === 'speech-to-speech'
+          ? 'speech-to-speech'
+          : 'streaming-stt-tts';
+      const status = getProviderStatus();
+
+      const sessionObj: BrowserLiveSession = {
+        callSid,
+        baseUrl,
+        ws,
+        engine: initialEngine,
+        voiceProvider: reqUrl.searchParams.get('voiceProvider') || status.activeVoiceProvider,
+        voiceId: reqUrl.searchParams.get('voiceId') || '',
+        stylePrompt: '',
+        baseVoiceName: reqUrl.searchParams.get('baseVoiceName') || 'Charon',
+        mode: reqUrl.searchParams.get('mode') === 'pstn' ? 'pstn' : 'local-preview',
+        monitorSelf: reqUrl.searchParams.get('mode') !== 'pstn',
+        geminiSession: null,
+        geminiConnecting: false,
+        pendingPcmQueue: [],
+        pendingRawPcmChunks: [],
+        pendingRawPcmBytes: 0,
+        pendingTextBuffer: '',
+        latestInterimText: '',
+        flushTimer: null,
+        sentNotice: false,
+        closed: false,
+      };
+      const browserPingTimer = setInterval(() => {
+        if (ws.readyState === ws.OPEN) {
+          try {
+            ws.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, 15_000);
+
+      const prevSession = browserLiveSessions.get(callSid);
+      if (prevSession && prevSession.ws !== ws) {
+        prevSession.closed = true;
+        if (prevSession.flushTimer) clearTimeout(prevSession.flushTimer);
+        try {
+          prevSession.geminiSession?.close();
+        } catch {
+          // ignore
+        }
+        try {
+          prevSession.ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      browserLiveSessions.set(callSid, sessionObj);
+
+      const safeSend = (payload: Record<string, unknown>) => {
+        if (!sessionObj.closed && ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify(payload));
+        }
+      };
+
+      const clearRawPcmBuffer = () => {
+        sessionObj.pendingRawPcmChunks = [];
+        sessionObj.pendingRawPcmBytes = 0;
+      };
+
+      const flushTranscriptToVoice = async (forcedText?: string) => {
+        if (sessionObj.flushTimer) {
+          clearTimeout(sessionObj.flushTimer);
+          sessionObj.flushTimer = null;
+        }
+        let phrase = (forcedText ?? (sessionObj.pendingTextBuffer || sessionObj.latestInterimText)).trim();
+        sessionObj.pendingTextBuffer = '';
+        sessionObj.latestInterimText = '';
+
+        // Rolling audio safety net: if Live STT returned nothing yet when flush triggered, transcribe buffered PCM16
+        if (!phrase && !forcedText && sessionObj.pendingRawPcmBytes >= 9600 && process.env.GEMINI_API_KEY) {
+          const wavBuf = pcm16BufferToWav(Buffer.concat(sessionObj.pendingRawPcmChunks), 16000, 1);
+          clearRawPcmBuffer();
+          try {
+            phrase = (await transcribeAudioWithFallback('audio/wav', wavBuf.toString('base64'))).trim();
+          } catch {
+            // ignore fallback failure
+          }
+        } else {
+          clearRawPcmBuffer();
+        }
+
+        if (!phrase) return;
+
+        safeSend({ type: 'synthesizing', text: phrase });
+        try {
+          const result = await streamTextToCallAndBrowser({
+            text: phrase,
+            voiceProvider: sessionObj.voiceProvider,
+            voiceId: sessionObj.voiceId,
+            stylePrompt: sessionObj.stylePrompt,
+            baseVoiceName: sessionObj.baseVoiceName,
+            callSid: sessionObj.callSid,
+            baseUrl: sessionObj.baseUrl,
+            browserWs: ws,
+            sendPreviewToBrowser: sessionObj.mode === 'local-preview' || sessionObj.monitorSelf,
+          });
+          safeSend({
+            type: 'spoken',
+            text: phrase,
+            provider: result.provider,
+            estimatedCostCents: result.estimatedCostCents,
+          });
+        } catch (err) {
+          const formatted = formatFriendlyError(err, 'Live cloned voice synthesis failed.');
+          safeSend({ type: 'error', message: formatted.message });
+        }
+      };
+
+      const ensureGeminiLiveStt = async () => {
+        if (
+          sessionObj.closed ||
+          sessionObj.engine !== 'streaming-stt-tts' ||
+          sessionObj.geminiSession ||
+          sessionObj.geminiConnecting ||
+          !process.env.GEMINI_API_KEY
+        ) {
+          return;
+        }
+        sessionObj.geminiConnecting = true;
+        try {
+          const gSession = await liveAi.live.connect({
+            model: 'gemini-3.5-transcribe-live',
+            config: {
+              responseModalities: [Modality.TEXT],
+              inputAudioTranscription: {
+                languageCodes: [],
+              },
+            },
+            callbacks: {
+              onmessage: (message: LiveServerMessage) => {
+                if (sessionObj.closed || sessionObj.engine !== 'streaming-stt-tts') return;
+                const content = message.serverContent;
+                if (content?.interimInputTranscription?.text) {
+                  sessionObj.latestInterimText = content.interimInputTranscription.text.trim();
+                  safeSend({
+                    type: 'interim_transcript',
+                    text: sessionObj.latestInterimText,
+                  });
+                }
+                if (content?.inputTranscription?.text) {
+                  const chunk = content.inputTranscription.text.trim();
+                  if (chunk) {
+                    sessionObj.latestInterimText = '';
+                    sessionObj.pendingTextBuffer = sessionObj.pendingTextBuffer
+                      ? `${sessionObj.pendingTextBuffer} ${chunk}`.trim()
+                      : chunk;
+                    safeSend({ type: 'interim_transcript', text: sessionObj.pendingTextBuffer });
+                    if (sessionObj.flushTimer) clearTimeout(sessionObj.flushTimer);
+                    const endsWithSentence = /[.!?]$/.test(sessionObj.pendingTextBuffer);
+                    sessionObj.flushTimer = setTimeout(
+                      () => {
+                        void flushTranscriptToVoice();
+                      },
+                      endsWithSentence ? 120 : 300,
+                    );
+                  }
+                }
+                const vaType = (message.voiceActivity as { type?: string; voiceActivityType?: string } | undefined)?.type ||
+                  (message.voiceActivity as { voiceActivityType?: string } | undefined)?.voiceActivityType;
+                if (
+                  (vaType === 'ACTIVITY_END' ||
+                    content?.generationComplete ||
+                    content?.turnComplete) &&
+                  (sessionObj.pendingTextBuffer.trim() || sessionObj.latestInterimText.trim())
+                ) {
+                  if (sessionObj.flushTimer) clearTimeout(sessionObj.flushTimer);
+                  sessionObj.flushTimer = setTimeout(() => {
+                    void flushTranscriptToVoice();
+                  }, 60);
+                }
+              },
+              onerror: (err) => {
+                console.warn('Gemini Live STT error:', err);
+                sessionObj.geminiSession = null;
+              },
+              onclose: () => {
+                sessionObj.geminiSession = null;
+              },
+            },
+          });
+          if (sessionObj.closed || sessionObj.engine !== 'streaming-stt-tts') {
+            try {
+              gSession.close();
+            } catch {
+              // ignore
+            }
+          } else {
+            sessionObj.geminiSession = gSession;
+            // Flush any audio buffered while Live STT handshake was connecting
+            while (sessionObj.pendingPcmQueue.length > 0) {
+              const queued = sessionObj.pendingPcmQueue.shift();
+              if (queued) {
+                gSession.sendRealtimeInput({
+                  audio: { data: queued, mimeType: 'audio/pcm;rate=16000' },
+                });
+              }
+            }
+            safeSend({ type: 'stt_ready', engine: sessionObj.engine });
+          }
+        } catch (err) {
+          console.warn('Could not open gemini-3.5-transcribe-live session:', err);
+          safeSend({
+            type: 'stt_fallback',
+            message: 'Using low-latency phrase streaming fallback.',
+          });
+        } finally {
+          sessionObj.geminiConnecting = false;
+        }
+      };
+
+      const closeGeminiLiveStt = () => {
+        if (sessionObj.flushTimer) {
+          clearTimeout(sessionObj.flushTimer);
+          sessionObj.flushTimer = null;
+        }
+        sessionObj.pendingPcmQueue = [];
+        clearRawPcmBuffer();
+        if (sessionObj.geminiSession) {
+          try {
+            sessionObj.geminiSession.close();
+          } catch {
+            // ignore
+          }
+          sessionObj.geminiSession = null;
+        }
+      };
+
+      safeSend({
+        type: 'ready',
+        engine: sessionObj.engine,
+        speechToSpeechAvailable: Boolean(process.env.ELEVENLABS_API_KEY),
+        twilioStreamConnected: Boolean(twilioLiveStreams.get(callSid)),
+      });
+
+      if (sessionObj.engine === 'streaming-stt-tts') {
+        void ensureGeminiLiveStt();
+      }
+
+      ws.on('message', async (rawData) => {
+        try {
+          const msg = JSON.parse(rawData.toString()) as {
+            type?: string;
+            engine?: 'streaming-stt-tts' | 'speech-to-speech';
+            voiceProvider?: string;
+            voiceId?: string;
+            stylePrompt?: string;
+            baseVoiceName?: string;
+            monitorSelf?: boolean;
+            pcm16Base64?: string;
+            wavBase64?: string;
+            text?: string;
+          };
+
+          if (msg.type === 'config') {
+            if (msg.voiceProvider) sessionObj.voiceProvider = msg.voiceProvider;
+            if (typeof msg.voiceId === 'string') sessionObj.voiceId = msg.voiceId;
+            if (typeof msg.stylePrompt === 'string') sessionObj.stylePrompt = msg.stylePrompt;
+            if (msg.baseVoiceName) sessionObj.baseVoiceName = msg.baseVoiceName;
+            if (typeof msg.monitorSelf === 'boolean') sessionObj.monitorSelf = msg.monitorSelf;
+            if (msg.engine && msg.engine !== sessionObj.engine) {
+              sessionObj.engine = msg.engine;
+              sessionObj.sentNotice = false;
+              if (msg.engine === 'streaming-stt-tts') {
+                void ensureGeminiLiveStt();
+              } else {
+                closeGeminiLiveStt();
+              }
+            }
+            return;
+          }
+
+          if (msg.type === 'switch_engine' && msg.engine) {
+            sessionObj.engine = msg.engine;
+            sessionObj.sentNotice = false;
+            if (msg.engine === 'streaming-stt-tts') {
+              void ensureGeminiLiveStt();
+            } else {
+              closeGeminiLiveStt();
+            }
+            safeSend({ type: 'engine_switched', engine: sessionObj.engine });
+            return;
+          }
+
+          if (msg.type === 'barge_in') {
+            const twilioStream = twilioLiveStreams.get(sessionObj.callSid);
+            if (twilioStream?.bidirectional) {
+              clearTwilioStreamAudio(twilioStream.ws, twilioStream.streamSid);
+            } else if (
+              sessionObj.callSid.startsWith('CA') &&
+              process.env.TWILIO_ACCOUNT_SID &&
+              process.env.TWILIO_AUTH_TOKEN &&
+              sessionObj.baseUrl
+            ) {
+              const sid = process.env.TWILIO_ACCOUNT_SID;
+              const authToken = process.env.TWILIO_AUTH_TOKEN;
+              void fetch(
+                `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(sessionObj.callSid)}.json`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Basic ${Buffer.from(`${sid}:${authToken}`).toString('base64')}`,
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                  },
+                  body: new URLSearchParams({
+                    Url: `${sessionObj.baseUrl}/api/twilio/twiml/live`,
+                    Method: 'POST',
+                  }),
+                },
+              ).catch(() => {});
+            }
+            return;
+          }
+
+          if (msg.type === 'flush_phrase') {
+            await flushTranscriptToVoice(msg.text || undefined);
+            return;
+          }
+
+          if (msg.type === 'speak_text' && msg.text) {
+            await flushTranscriptToVoice(msg.text);
+            return;
+          }
+
+          if (msg.type === 'mic_pcm16' && msg.pcm16Base64 && sessionObj.engine === 'streaming-stt-tts') {
+            const pcmBuf = Buffer.from(msg.pcm16Base64, 'base64');
+            if (pcmBuf.length > 0) {
+              sessionObj.pendingRawPcmChunks.push(pcmBuf);
+              sessionObj.pendingRawPcmBytes += pcmBuf.length;
+              while (sessionObj.pendingRawPcmBytes > 384_000 && sessionObj.pendingRawPcmChunks.length > 1) {
+                const dropped = sessionObj.pendingRawPcmChunks.shift();
+                if (dropped) sessionObj.pendingRawPcmBytes -= dropped.length;
+              }
+            }
+            if (!sessionObj.geminiSession && !sessionObj.geminiConnecting) {
+              void ensureGeminiLiveStt();
+            }
+            if (sessionObj.geminiSession) {
+              sessionObj.geminiSession.sendRealtimeInput({
+                audio: { data: msg.pcm16Base64, mimeType: 'audio/pcm;rate=16000' },
+              });
+            } else {
+              sessionObj.pendingPcmQueue.push(msg.pcm16Base64);
+              if (sessionObj.pendingPcmQueue.length > 40) {
+                sessionObj.pendingPcmQueue.shift();
+              }
+            }
+            return;
+          }
+
+          if (msg.type === 's2s_utterance' && msg.wavBase64) {
+            const wavBuf = Buffer.from(msg.wavBase64, 'base64');
+            if (wavBuf.length < 400) return;
+
+            const canUseElevenS2S =
+              Boolean(process.env.ELEVENLABS_API_KEY) &&
+              sessionObj.voiceProvider === 'elevenlabs' &&
+              Boolean(sessionObj.voiceId && !sessionObj.voiceId.startsWith('gemini-'));
+
+            if (canUseElevenS2S) {
+              safeSend({ type: 'synthesizing', text: 'Direct speech-to-speech...' });
+              const resS2S = await streamElevenLabsSpeechToSpeech({
+                wavBuffer: wavBuf,
+                voiceId: sessionObj.voiceId,
+                callSid: sessionObj.callSid,
+                baseUrl: sessionObj.baseUrl,
+                browserWs: ws,
+                sendPreviewToBrowser: sessionObj.mode === 'local-preview' || sessionObj.monitorSelf,
+              });
+              safeSend({
+                type: 'spoken',
+                text: '(Direct Speech-to-Speech)',
+                provider: 'elevenlabs-s2s',
+                estimatedCostCents: resS2S.estimatedCostCents,
+              });
+            } else {
+              if (!sessionObj.sentNotice) {
+                sessionObj.sentNotice = true;
+                safeSend({
+                  type: 'engine_notice',
+                  message:
+                    'Direct Speech-to-Speech uses ElevenLabs Voice Cloning (ELEVENLABS_API_KEY + clone in Voice Studio). Using your active cloned voice fallback automatically so you can still speak live.',
+                });
+              }
+              const transcript = await transcribeAudioWithFallback('audio/wav', msg.wavBase64);
+              if (transcript) {
+                await flushTranscriptToVoice(transcript);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('Browser live WS message error:', err);
+          const formatted = formatFriendlyError(err, 'Live audio streaming error.');
+          safeSend({ type: 'error', message: formatted.message });
+        }
+      });
+
+      ws.on('close', () => {
+        clearInterval(browserPingTimer);
+        sessionObj.closed = true;
+        closeGeminiLiveStt();
+        if (browserLiveSessions.get(callSid)?.ws === ws) {
+          browserLiveSessions.delete(callSid);
+        }
+      });
+    }
+  });
+
+  server.listen(port, '0.0.0.0', () => {
     console.log(`RelayTone server running on http://0.0.0.0:${port}`);
   });
 }

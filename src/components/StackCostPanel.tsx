@@ -277,6 +277,9 @@ export function StackCostPanel({ providerStatus, callLogs, smsMessages }: StackC
               Low-latency clone: <code className="font-mono">CARTESIA_API_KEY</code>
             </p>
             <p className="text-xs text-slate-600">
+              Direct Speech-to-Speech: <code className="font-mono">ELEVENLABS_API_KEY</code>
+            </p>
+            <p className="text-xs text-slate-600">
               Self-hosted XTTS/Kokoro: <code className="font-mono">SELF_HOSTED_TTS_URL</code>
             </p>
           </div>

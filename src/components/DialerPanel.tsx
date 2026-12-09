@@ -13,16 +13,26 @@ import {
   AlertCircle,
   Mic,
   Square,
+  Radio,
+  Zap,
+  Info,
 } from 'lucide-react';
 import type {
   CallLog,
   CallStatusEvent,
   Contact,
+  LiveSpeechEngine,
   ProviderStatus,
   VoiceScript,
   WorkspaceConfig,
 } from '../types';
 import { blobToBase64, decodeBase64ToBytes, readJsonResponse } from '../utils/http';
+import {
+  decodeMulawBytesToFloat32,
+  downsampleFloat32ToPcm16Bytes,
+  encodePcm16BytesAsWav,
+  uint8ToBase64,
+} from '../utils/audioCodec';
 import { playHangupTone, startOutboundRingback, unlockAudio } from '../utils/ringtone';
 
 interface DialerPanelProps {
@@ -65,6 +75,8 @@ interface DialerPanelProps {
   ) => Promise<void>;
 }
 
+const LIVE_ENGINE_STORAGE_KEY = 'relaytone_live_engine';
+
 export function DialerPanel({
   workspace,
   providerStatus,
@@ -92,10 +104,24 @@ export function DialerPanel({
   const [calling, setCalling] = useState(false);
   const [testingRing, setTestingRing] = useState(false);
   const [previewOnly, setPreviewOnly] = useState(false);
+  const [liveEngine, setLiveEngine] = useState<LiveSpeechEngine>(() => {
+    try {
+      const saved = window.localStorage.getItem(LIVE_ENGINE_STORAGE_KEY);
+      if (saved === 'speech-to-speech' || saved === 'streaming-stt-tts') return saved;
+    } catch {
+      // ignore
+    }
+    return 'streaming-stt-tts';
+  });
   const [speaking, setSpeaking] = useState(false);
   const [micRecording, setMicRecording] = useState(false);
   const [micSpeechDetected, setMicSpeechDetected] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [callerSpeaking, setCallerSpeaking] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [twilioStreamConnected, setTwilioStreamConnected] = useState<boolean | null>(null);
+  const [liveCaption, setLiveCaption] = useState('');
+  const [engineNotice, setEngineNotice] = useState('');
   const [preCallRecording, setPreCallRecording] = useState(false);
   const [openingAudio, setOpeningAudio] = useState<{
     base64: string;
@@ -117,24 +143,40 @@ export function DialerPanel({
   } | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [lastAudioUrl, setLastAudioUrl] = useState<string | null>(null);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeCallRef = useRef(activeCall);
   activeCallRef.current = activeCall;
   const micRecordingRef = useRef(micRecording);
   micRecordingRef.current = micRecording;
-  const micSessionRef = useRef<{
+  const liveEngineRef = useRef<LiveSpeechEngine>(liveEngine);
+  liveEngineRef.current = liveEngine;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+
+  const liveWsRef = useRef<WebSocket | null>(null);
+  const sttFallbackRef = useRef(false);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const nextPlaybackTimeRef = useRef<number>(0);
+  const previewDuckUntilRef = useRef<number>(0);
+  const callerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const micStreamSessionRef = useRef<{
     active: boolean;
     stream: MediaStream;
-    audioCtx: AudioContext | null;
-    vadTimer: ReturnType<typeof setInterval> | null;
-    recorder: MediaRecorder | null;
-    chunks: Blob[];
+    captureCtx: AudioContext | null;
+    processor: ScriptProcessorNode | null;
+    silentGain: GainNode | null;
+    preRoll: Uint8Array[];
+    pendingWsChunks: Uint8Array[];
+    utteranceChunks: Uint8Array[];
     speechDetected: boolean;
+    lastVoiceAt: number;
     silenceSince: number;
     segmentStartedAt: number;
-    manualFlush: boolean;
-    discardSegment: boolean;
+    noiseFloor: number;
   } | null>(null);
+
   const preCallRecorderRef = useRef<MediaRecorder | null>(null);
   const preCallChunksRef = useRef<Blob[]>([]);
   const preCallStartedAtRef = useRef<number>(0);
@@ -143,6 +185,34 @@ export function DialerPanel({
   const finalizedLogIdsRef = useRef<Set<string>>(new Set());
   const autoMicStartedForCallRef = useRef<string>('');
   const preWarmedStreamRef = useRef<MediaStream | null>(null);
+  const handledStatusSeqRef = useRef<number>(0);
+
+  const elevenS2sConfigured = Boolean(
+    providerStatus?.speechToSpeechAvailable &&
+      workspace?.voiceProvider === 'elevenlabs' &&
+      workspace?.voiceId &&
+      !workspace.voiceId.startsWith('gemini-'),
+  );
+
+  const handleSelectEngine = (nextEngine: LiveSpeechEngine) => {
+    setLiveEngine(nextEngine);
+    liveEngineRef.current = nextEngine;
+    setEngineNotice('');
+    setLiveCaption('');
+    try {
+      window.localStorage.setItem(LIVE_ENGINE_STORAGE_KEY, nextEngine);
+    } catch {
+      // ignore
+    }
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(
+        JSON.stringify({
+          type: 'switch_engine',
+          engine: nextEngine,
+        }),
+      );
+    }
+  };
 
   const stopOutboundRing = () => {
     if (outboundRingStopRef.current) {
@@ -172,6 +242,74 @@ export function DialerPanel({
     await onUpdateCallLog(logId, cleanPatch);
   };
 
+  const scheduleMulawPlayback = (mulawBase64: string, isSelfPreview: boolean) => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
+        playbackCtxRef.current = new AudioCtx();
+        nextPlaybackTimeRef.current = 0;
+      }
+      const ctx = playbackCtxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const mulawBytes = decodeBase64ToBytes(mulawBase64);
+      if (mulawBytes.length === 0) return;
+      const float32 = decodeMulawBytesToFloat32(mulawBytes);
+      const buffer = ctx.createBuffer(1, float32.length, 8000);
+      buffer.getChannelData(0).set(float32);
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.01, nextPlaybackTimeRef.current);
+      source.start(startAt);
+      nextPlaybackTimeRef.current = startAt + buffer.duration;
+
+      if (isSelfPreview) {
+        const remainingMs = Math.max(0, (nextPlaybackTimeRef.current - now) * 1000);
+        previewDuckUntilRef.current = Math.max(previewDuckUntilRef.current, Date.now() + remainingMs + 220);
+      } else {
+        setCallerSpeaking(true);
+        if (callerTimerRef.current) clearTimeout(callerTimerRef.current);
+        callerTimerRef.current = setTimeout(() => setCallerSpeaking(false), 450);
+      }
+    } catch {
+      // ignore playback error
+    }
+  };
+
+  const closeLiveWs = () => {
+    if (liveWsRef.current) {
+      try {
+        liveWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      liveWsRef.current = null;
+    }
+    if (playbackCtxRef.current && playbackCtxRef.current.state !== 'closed') {
+      void playbackCtxRef.current.close().catch(() => {});
+    }
+    playbackCtxRef.current = null;
+    nextPlaybackTimeRef.current = 0;
+    previewDuckUntilRef.current = 0;
+    if (callerTimerRef.current) {
+      clearTimeout(callerTimerRef.current);
+      callerTimerRef.current = null;
+    }
+    setCallerSpeaking(false);
+    setWsConnected(false);
+    setTwilioStreamConnected(null);
+    setLiveCaption('');
+    sttFallbackRef.current = false;
+  };
+
   useEffect(() => {
     if (prefillPhone) {
       setToPhone(prefillPhone);
@@ -184,6 +322,7 @@ export function DialerPanel({
     if (acceptedIncomingCall) {
       stopOutboundRing();
       setErrorMsg('');
+      setEngineNotice('');
       setActiveCall({
         logId: acceptedIncomingCall.logId,
         providerCallId: acceptedIncomingCall.providerCallId || 'local',
@@ -214,6 +353,12 @@ export function DialerPanel({
     return () => {
       stopOutboundRing();
       stopLiveMicSession();
+      closeLiveWs();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       if (lastAudioUrl) URL.revokeObjectURL(lastAudioUrl);
     };
   }, [lastAudioUrl]);
@@ -307,9 +452,11 @@ export function DialerPanel({
   // Handle SSE call_status transitions for active outbound calls
   useEffect(() => {
     if (!lastCallStatus || !activeCall) return;
+    if (handledStatusSeqRef.current === lastCallStatus.seq) return;
     if (!activeCall.providerCallId || activeCall.providerCallId !== lastCallStatus.providerCallId) return;
 
     if (lastCallStatus.status === 'active' && activeCall.phase === 'ringing') {
+      handledStatusSeqRef.current = lastCallStatus.seq;
       stopOutboundRing();
       setActiveCall((prev) =>
         prev ? { ...prev, phase: 'connected', startedAt: Date.now() } : null,
@@ -318,11 +465,15 @@ export function DialerPanel({
       if (pendingOpeningClipRef.current) {
         const clip = pendingOpeningClipRef.current;
         pendingOpeningClipRef.current = null;
-        playBase64Audio(clip.base64, clip.mimeType);
+        if (activeCall.mode === 'local-preview') {
+          playBase64Audio(clip.base64, clip.mimeType);
+        }
       }
     } else if (lastCallStatus.status === 'completed' || lastCallStatus.status === 'failed') {
+      handledStatusSeqRef.current = lastCallStatus.seq;
       stopOutboundRing();
       stopLiveMicSession();
+      closeLiveWs();
       playHangupTone();
       const dur = activeCall.phase === 'connected' ? Math.max(1, Math.floor((Date.now() - activeCall.startedAt) / 1000)) : 0;
       void safeUpdateCallLog(activeCall.logId, {
@@ -337,16 +488,18 @@ export function DialerPanel({
         );
       }
       pendingOpeningClipRef.current = null;
+      activeCallRef.current = null;
       setActiveCall(null);
       setLastSpokenText('');
     }
   }, [lastCallStatus, activeCall]);
 
-  // Poll carrier call status while ringing so real ringback stops immediately on answer/hangup
+  // Poll carrier call status during ringing (1.5s) and connected PSTN calls (2.5s) so hangups never go stale
   useEffect(() => {
-    if (!activeCall || activeCall.phase !== 'ringing') return;
+    if (!activeCall) return;
 
     if (activeCall.mode === 'local-preview') {
+      if (activeCall.phase !== 'ringing') return;
       const previewTimer = setTimeout(() => {
         stopOutboundRing();
         setActiveCall((prev) =>
@@ -357,7 +510,7 @@ export function DialerPanel({
           pendingOpeningClipRef.current = null;
           playBase64Audio(clip.base64, clip.mimeType);
         }
-      }, 2400);
+      }, 2200);
       return () => clearTimeout(previewTimer);
     }
 
@@ -365,38 +518,50 @@ export function DialerPanel({
 
     let cancelled = false;
     const pollStatus = async () => {
+      const call = activeCallRef.current;
+      if (!call || cancelled) return;
       try {
         const token = await getToken();
-        const resp = await fetch(`/api/calls/${encodeURIComponent(activeCall.providerCallId)}/status`, {
+        const resp = await fetch(`/api/calls/${encodeURIComponent(call.providerCallId)}/status?live=1`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!resp.ok || cancelled) return;
-        const data = await readJsonResponse<{ status?: string; rawStatus?: string }>(resp);
+        const data = await readJsonResponse<{ status?: string; rawStatus?: string; duration?: number }>(resp);
         if (cancelled) return;
 
-        if (data.status === 'active') {
+        if (data.status === 'active' && call.phase === 'ringing') {
           stopOutboundRing();
           setActiveCall((prev) =>
             prev ? { ...prev, phase: 'connected', startedAt: Date.now() } : null,
           );
-          await safeUpdateCallLog(activeCall.logId, { status: 'active' });
-          if (pendingOpeningClipRef.current) {
-            const clip = pendingOpeningClipRef.current;
-            pendingOpeningClipRef.current = null;
-            playBase64Audio(clip.base64, clip.mimeType);
-          }
+          await safeUpdateCallLog(call.logId, { status: 'active' });
+          pendingOpeningClipRef.current = null;
         } else if (data.status === 'completed' || data.status === 'failed') {
           stopOutboundRing();
           stopLiveMicSession();
+          closeLiveWs();
           playHangupTone();
-          await safeUpdateCallLog(activeCall.logId, {
+          const computedDur =
+            typeof data.duration === 'number' && data.duration > 0
+              ? data.duration
+              : call.phase === 'connected'
+                ? Math.max(1, Math.floor((Date.now() - call.startedAt) / 1000))
+                : 0;
+          await safeUpdateCallLog(call.logId, {
             status: data.status === 'failed' ? 'failed' : 'completed',
-            durationSec: 0,
+            durationSec: computedDur,
           });
           setErrorMsg(
-            data.rawStatus ? `Call ${data.rawStatus}.` : 'Recipient did not answer.',
+            call.phase === 'ringing'
+              ? data.rawStatus
+                ? `Call ${data.rawStatus}.`
+                : 'Recipient did not answer.'
+              : data.rawStatus && data.rawStatus !== 'completed'
+                ? `Call ended (${data.rawStatus}).`
+                : 'Call ended on carrier.',
           );
           pendingOpeningClipRef.current = null;
+          activeCallRef.current = null;
           setActiveCall(null);
           setLastSpokenText('');
         }
@@ -405,17 +570,182 @@ export function DialerPanel({
       }
     };
 
+    const intervalMs = activeCall.phase === 'ringing' ? 1500 : 2500;
     const interval = setInterval(() => {
       void pollStatus();
-    }, 1500);
+    }, intervalMs);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeCall, getToken]);
+  }, [activeCall?.logId, activeCall?.phase, activeCall?.mode, activeCall?.providerCallId, getToken]);
+
+  // Open two-way live WebSocket as soon as call connects (with automatic reconnect if dropped)
+  useEffect(() => {
+    if (!activeCall || activeCall.phase !== 'connected') {
+      closeLiveWs();
+      return;
+    }
+
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const callSid = activeCall.providerCallId || 'local';
+    const callMode = activeCall.mode;
+
+    const scheduleReconnect = () => {
+      if (cancelled || reconnectTimer) return;
+      const current = activeCallRef.current;
+      if (!current || current.phase !== 'connected') return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!cancelled && activeCallRef.current?.phase === 'connected') {
+          void openWs();
+        }
+      }, 1200);
+    };
+
+    const openWs = async () => {
+      try {
+        const token = await getToken();
+        if (cancelled) return;
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const params = new URLSearchParams({
+          token,
+          callSid,
+          engine: liveEngineRef.current,
+          voiceProvider: workspaceRef.current?.voiceProvider || '',
+          voiceId: workspaceRef.current?.voiceId || '',
+          baseVoiceName: workspaceRef.current?.baseVoiceName || 'Charon',
+          mode: callMode,
+        });
+        const ws = new WebSocket(`${proto}//${window.location.host}/api/calls/live-ws?${params.toString()}`);
+        liveWsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+          ws.send(
+            JSON.stringify({
+              type: 'config',
+              engine: liveEngineRef.current,
+              voiceProvider: workspaceRef.current?.voiceProvider || '',
+              voiceId: workspaceRef.current?.voiceId || '',
+              stylePrompt: workspaceRef.current?.voiceStylePrompt || '',
+              baseVoiceName: workspaceRef.current?.baseVoiceName || 'Charon',
+              monitorSelf: callMode === 'local-preview',
+            }),
+          );
+          const pendingMic = micStreamSessionRef.current?.pendingWsChunks;
+          if (pendingMic && pendingMic.length > 0 && liveEngineRef.current === 'streaming-stt-tts') {
+            while (pendingMic.length > 0) {
+              const chunk = pendingMic.shift();
+              if (chunk && chunk.byteLength > 0) {
+                ws.send(JSON.stringify({ type: 'mic_pcm16', pcm16Base64: uint8ToBase64(chunk) }));
+              }
+            }
+          }
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data as string) as {
+              type?: string;
+              status?: string;
+              text?: string;
+              message?: string;
+              mulawBase64?: string;
+              estimatedCostCents?: number;
+              twilioStreamConnected?: boolean;
+              connected?: boolean;
+            };
+            if (msg.type === 'ready') {
+              if (typeof msg.twilioStreamConnected === 'boolean') {
+                setTwilioStreamConnected(msg.twilioStreamConnected);
+              }
+            } else if (msg.type === 'twilio_stream_status' && typeof msg.connected === 'boolean') {
+              setTwilioStreamConnected(msg.connected);
+            } else if (msg.type === 'caller_audio' && msg.mulawBase64) {
+              scheduleMulawPlayback(msg.mulawBase64, false);
+            } else if (msg.type === 'preview_audio' && msg.mulawBase64) {
+              scheduleMulawPlayback(msg.mulawBase64, true);
+            } else if (msg.type === 'interim_transcript' && msg.text) {
+              setLiveCaption(msg.text);
+            } else if (msg.type === 'synthesizing') {
+              setSpeaking(true);
+            } else if (msg.type === 'spoken') {
+              setSpeaking(false);
+              setLiveCaption('');
+              if (msg.text) setLastSpokenText(msg.text);
+              const call = activeCallRef.current;
+              if (call) {
+                const nextCost = Number(
+                  (call.accumulatedCostCents + (msg.estimatedCostCents || 0)).toFixed(3),
+                );
+                setActiveCall((prev) => (prev ? { ...prev, accumulatedCostCents: nextCost } : null));
+                void safeUpdateCallLog(call.logId, {
+                  scriptText: msg.text || call.name || 'Live voice call',
+                  estimatedCostCents: nextCost,
+                });
+              }
+            } else if (msg.type === 'call_ended') {
+              cancelled = true;
+              setSpeaking(false);
+              stopOutboundRing();
+              stopLiveMicSession();
+              const call = activeCallRef.current;
+              activeCallRef.current = null;
+              closeLiveWs();
+              playHangupTone();
+              if (call) {
+                const dur = Math.max(1, Math.floor((Date.now() - call.startedAt) / 1000));
+                void safeUpdateCallLog(call.logId, {
+                  status: msg.status === 'failed' ? 'failed' : 'completed',
+                  durationSec: dur,
+                });
+              }
+              if (msg.message) setErrorMsg(msg.message);
+              pendingOpeningClipRef.current = null;
+              setActiveCall(null);
+              setLastSpokenText('');
+            } else if (msg.type === 'stt_fallback') {
+              sttFallbackRef.current = true;
+              if (msg.message) setEngineNotice(msg.message);
+            } else if (msg.type === 'engine_notice' && msg.message) {
+              setEngineNotice(msg.message);
+            } else if (msg.type === 'error' && msg.message) {
+              setSpeaking(false);
+              setErrorMsg(msg.message);
+            }
+          } catch {
+            // ignore malformed WS frame
+          }
+        };
+
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (liveWsRef.current === ws) liveWsRef.current = null;
+          scheduleReconnect();
+        };
+      } catch {
+        setWsConnected(false);
+        scheduleReconnect();
+      }
+    };
+
+    void openWs();
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      closeLiveWs();
+    };
+  }, [activeCall?.logId, activeCall?.phase, getToken]);
 
   const handleStartCall = async () => {
     setErrorMsg('');
+    setEngineNotice('');
     const targetPhone = toPhone.trim();
     if (!targetPhone && !previewOnly) {
       setErrorMsg('Enter a recipient phone number to call.');
@@ -527,6 +857,16 @@ export function DialerPanel({
   const handleMidCallSpeak = async (textToSpeak: string) => {
     if (!activeCall || !textToSpeak.trim()) return;
     setErrorMsg('');
+    const phrase = textToSpeak.trim();
+
+    // Fast path over live WebSocket when active
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      setSpeaking(true);
+      liveWsRef.current.send(JSON.stringify({ type: 'speak_text', text: phrase }));
+      setLivePhrase('');
+      return;
+    }
+
     setSpeaking(true);
     try {
       const token = await getToken();
@@ -537,7 +877,7 @@ export function DialerPanel({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          text: textToSpeak.trim(),
+          text: phrase,
           voiceProvider: workspace?.voiceProvider,
           voiceId: workspace?.voiceId,
           stylePrompt: workspace?.voiceStylePrompt,
@@ -553,19 +893,17 @@ export function DialerPanel({
       if (!resp.ok) {
         throw new Error(data.error || 'Could not synthesize live phrase.');
       }
-      if (data.audioBase64 && data.mimeType) {
-        if (activeCall.mode === 'local-preview' || !micRecordingRef.current) {
-          playBase64Audio(data.audioBase64, data.mimeType);
-        }
+      if (data.audioBase64 && data.mimeType && activeCall.mode === 'local-preview') {
+        playBase64Audio(data.audioBase64, data.mimeType);
       }
       const nextCost = Number((activeCall.accumulatedCostCents + (data.estimatedCostCents || 0)).toFixed(3));
       setActiveCall((prev) => (prev ? { ...prev, accumulatedCostCents: nextCost } : null));
       await safeUpdateCallLog(activeCall.logId, {
-        scriptText: textToSpeak.trim(),
+        scriptText: phrase,
         estimatedCostCents: nextCost,
       });
       setLivePhrase('');
-      setLastSpokenText(textToSpeak.trim());
+      setLastSpokenText(phrase);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Speak failed.');
     } finally {
@@ -573,42 +911,11 @@ export function DialerPanel({
     }
   };
 
-  function stopLiveMicSession() {
-    if (preWarmedStreamRef.current) {
-      preWarmedStreamRef.current.getTracks().forEach((t) => t.stop());
-      preWarmedStreamRef.current = null;
-    }
-    const session = micSessionRef.current;
-    if (!session) return;
-    session.active = false;
-    session.discardSegment = true;
-    if (session.vadTimer) {
-      clearInterval(session.vadTimer);
-      session.vadTimer = null;
-    }
-    try {
-      if (session.recorder && session.recorder.state !== 'inactive') {
-        session.recorder.stop();
-      }
-    } catch {
-      // ignore stop error
-    }
-    session.stream.getTracks().forEach((t) => t.stop());
-    if (session.audioCtx && session.audioCtx.state !== 'closed') {
-      void session.audioCtx.close().catch(() => {});
-    }
-    micSessionRef.current = null;
-    setMicRecording(false);
-    setMicSpeechDetected(false);
-    setMicLevel(0);
-  }
-
-  const sendVoiceSegment = async (blob: Blob, isManual: boolean) => {
+  const sendWavUtteranceFallbackHttp = async (wavBytes: Uint8Array, isManual: boolean) => {
     const call = activeCallRef.current;
-    if (!call || blob.size < 400) return;
+    if (!call || wavBytes.byteLength < 600) return;
     setSpeaking(true);
     try {
-      const audioBase64 = await blobToBase64(blob);
       const token = await getToken();
       const resp = await fetch(
         `/api/calls/${encodeURIComponent(call.providerCallId)}/speak-audio`,
@@ -619,12 +926,12 @@ export function DialerPanel({
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            audioBase64,
-            mimeType: blob.type || 'audio/webm',
-            voiceProvider: workspace?.voiceProvider,
-            voiceId: workspace?.voiceId,
-            stylePrompt: workspace?.voiceStylePrompt,
-            baseVoiceName: workspace?.baseVoiceName,
+            audioBase64: uint8ToBase64(wavBytes),
+            mimeType: 'audio/wav',
+            voiceProvider: workspaceRef.current?.voiceProvider,
+            voiceId: workspaceRef.current?.voiceId,
+            stylePrompt: workspaceRef.current?.voiceStylePrompt,
+            baseVoiceName: workspaceRef.current?.baseVoiceName,
           }),
         },
       );
@@ -639,16 +946,12 @@ export function DialerPanel({
         if (!isManual && resp.status === 400 && data.error?.includes('No clear speech')) {
           return;
         }
-        throw new Error(data.error || 'Could not convert speech to cloned voice.');
+        throw new Error(data.error || 'Could not convert speech.');
       }
-      if (data.audioBase64 && data.mimeType) {
-        if (call.mode === 'local-preview' || !micRecordingRef.current) {
-          playBase64Audio(data.audioBase64, data.mimeType);
-        }
+      if (data.audioBase64 && data.mimeType && call.mode === 'local-preview') {
+        playBase64Audio(data.audioBase64, data.mimeType);
       }
-      if (data.transcript) {
-        setLastSpokenText(data.transcript);
-      }
+      if (data.transcript) setLastSpokenText(data.transcript);
       const nextCost = Number(
         (call.accumulatedCostCents + (data.estimatedCostCents || 0)).toFixed(3),
       );
@@ -664,8 +967,70 @@ export function DialerPanel({
     }
   };
 
+  const flushUtteranceChunks = (isManual: boolean) => {
+    const session = micStreamSessionRef.current;
+    if (!session) return;
+
+    if (
+      liveEngineRef.current === 'streaming-stt-tts' &&
+      !sttFallbackRef.current &&
+      liveWsRef.current &&
+      liveWsRef.current.readyState === WebSocket.OPEN
+    ) {
+      liveWsRef.current.send(JSON.stringify({ type: 'flush_phrase' }));
+      return;
+    }
+
+    if (session.utteranceChunks.length === 0) return;
+    const chunksToSend = session.utteranceChunks;
+    session.utteranceChunks = [];
+    session.speechDetected = false;
+    session.silenceSince = 0;
+    session.segmentStartedAt = Date.now();
+    setMicSpeechDetected(false);
+
+    const wavBytes = encodePcm16BytesAsWav(chunksToSend, 16000);
+    if (wavBytes.byteLength < 1000) return;
+
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      setSpeaking(true);
+      liveWsRef.current.send(
+        JSON.stringify({
+          type: 's2s_utterance',
+          wavBase64: uint8ToBase64(wavBytes),
+        }),
+      );
+    } else {
+      void sendWavUtteranceFallbackHttp(wavBytes, isManual);
+    }
+  };
+
+  function stopLiveMicSession() {
+    if (preWarmedStreamRef.current) {
+      preWarmedStreamRef.current.getTracks().forEach((t) => t.stop());
+      preWarmedStreamRef.current = null;
+    }
+    const session = micStreamSessionRef.current;
+    if (!session) return;
+    session.active = false;
+    try {
+      session.processor?.disconnect();
+      session.silentGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    session.stream.getTracks().forEach((t) => t.stop());
+    if (session.captureCtx && session.captureCtx.state !== 'closed') {
+      void session.captureCtx.close().catch(() => {});
+    }
+    micStreamSessionRef.current = null;
+    setMicRecording(false);
+    setMicSpeechDetected(false);
+    setMicLevel(0);
+  }
+
   const startLiveMicSession = async () => {
-    if (!activeCallRef.current || micSessionRef.current?.active) return;
+    if (!activeCallRef.current || micStreamSessionRef.current?.active) return;
     setErrorMsg('');
     try {
       const preWarmed = preWarmedStreamRef.current;
@@ -685,124 +1050,156 @@ export function DialerPanel({
         return;
       }
 
-      let audioCtx: AudioContext | null = null;
-      let analyser: AnalyserNode | null = null;
-      try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          audioCtx = new AudioCtx();
-          await audioCtx.resume().catch(() => {});
-          const source = audioCtx.createMediaStreamSource(stream);
-          analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 1024;
-          source.connect(analyser);
-        }
-      } catch {
-        audioCtx = null;
-        analyser = null;
-      }
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const captureCtx = new AudioCtx();
+      await captureCtx.resume().catch(() => {});
+      const source = captureCtx.createMediaStreamSource(stream);
+      const processor = captureCtx.createScriptProcessor(2048, 1, 1);
+      const silentGain = captureCtx.createGain();
+      silentGain.gain.value = 0;
 
       const session = {
         active: true,
         stream,
-        audioCtx,
-        vadTimer: null as ReturnType<typeof setInterval> | null,
-        recorder: null as MediaRecorder | null,
-        chunks: [] as Blob[],
+        captureCtx,
+        processor,
+        silentGain,
+        preRoll: [] as Uint8Array[],
+        pendingWsChunks: [] as Uint8Array[],
+        utteranceChunks: [] as Uint8Array[],
         speechDetected: false,
+        lastVoiceAt: 0,
         silenceSince: 0,
         segmentStartedAt: Date.now(),
-        manualFlush: false,
-        discardSegment: false,
+        noiseFloor: 0.0025,
       };
-      micSessionRef.current = session;
+      micStreamSessionRef.current = session;
       setMicRecording(true);
       setMicSpeechDetected(false);
 
-      const startSegment = () => {
-        if (!session.active || activeCallRef.current?.phase !== 'connected') return;
-        const recorder = new MediaRecorder(stream);
-        session.chunks = [];
-        session.speechDetected = false;
-        session.silenceSince = 0;
-        session.segmentStartedAt = Date.now();
-        session.manualFlush = false;
-        session.discardSegment = false;
-        setMicSpeechDetected(false);
+      processor.onaudioprocess = (e) => {
+        if (!session.active) return;
+        const call = activeCallRef.current;
+        if (!call || call.phase !== 'connected') return;
 
-        recorder.ondataavailable = (e) => {
-          if (e.data.size > 0) session.chunks.push(e.data);
-        };
-        recorder.onstop = () => {
-          const shouldSend = !session.discardSegment && (session.speechDetected || session.manualFlush);
-          const isManual = session.manualFlush;
-          const blob = new Blob(session.chunks, { type: recorder.mimeType || 'audio/webm' });
-          if (session.active && activeCallRef.current?.phase === 'connected') {
-            startSegment();
-          }
-          if (shouldSend && blob.size > 0) {
-            void sendVoiceSegment(blob, isManual);
-          }
-        };
-        session.recorder = recorder;
-        recorder.start(250);
-      };
+        // Avoid feeding local-preview speaker output back into laptop mic
+        if (call.mode === 'local-preview' && Date.now() < previewDuckUntilRef.current) {
+          setMicLevel(0);
+          return;
+        }
+        if (
+          call.mode === 'local-preview' &&
+          audioRef.current &&
+          !audioRef.current.paused
+        ) {
+          setMicLevel(0);
+          return;
+        }
 
-      startSegment();
+        const input = e.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i++) {
+          sumSq += input[i] * input[i];
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+        setMicLevel(Math.min(100, Math.round(rms * 850)));
 
-      if (analyser) {
-        const dataBuf = new Uint8Array(analyser.fftSize);
-        let noiseFloor = 0.004;
-        session.vadTimer = setInterval(() => {
-          if (!session.active || !analyser) return;
-          if (
-            activeCallRef.current?.mode === 'local-preview' &&
-            audioRef.current &&
-            !audioRef.current.paused
-          ) {
-            setMicLevel(0);
-            return;
-          }
-          analyser.getByteTimeDomainData(dataBuf);
-          let sumSq = 0;
-          for (let i = 0; i < dataBuf.length; i++) {
-            const norm = (dataBuf[i] - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / dataBuf.length);
-          setMicLevel(Math.min(100, Math.round(rms * 900)));
-
-          const threshold = Math.max(0.009, noiseFloor * 2.1);
-          const now = Date.now();
-          if (rms > threshold) {
+        const threshold = Math.max(0.0035, session.noiseFloor * 1.75);
+        const now = Date.now();
+        const isVoice = rms > threshold;
+        const justStartedSpeech = isVoice && !session.speechDetected;
+        if (isVoice) {
+          session.lastVoiceAt = now;
+          if (!session.speechDetected) {
             session.speechDetected = true;
-            session.silenceSince = 0;
+            session.segmentStartedAt = now;
             setMicSpeechDetected(true);
-          } else {
-            noiseFloor = Math.min(0.015, noiseFloor * 0.92 + rms * 0.08);
-            if (session.speechDetected) {
-              if (!session.silenceSince) session.silenceSince = now;
-              if (now - session.silenceSince >= 750) {
-                if (session.recorder && session.recorder.state === 'recording') {
-                  session.recorder.stop();
-                }
-                return;
+          }
+          session.silenceSince = 0;
+        } else {
+          session.noiseFloor = Math.min(0.008, session.noiseFloor * 0.94 + rms * 0.06);
+        }
+
+        const pcm16Bytes = downsampleFloat32ToPcm16Bytes(input, captureCtx.sampleRate, 16000);
+        const wsOpen = Boolean(liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN);
+
+        // Path A: Continuous PCM16 stream to Gemini Live STT (1.05s trailing silence + flush on pause)
+        if (liveEngineRef.current === 'streaming-stt-tts' && !sttFallbackRef.current) {
+          if (justStartedSpeech && session.preRoll.length > 0) {
+            for (const preChunk of session.preRoll) {
+              if (wsOpen) {
+                liveWsRef.current!.send(
+                  JSON.stringify({ type: 'mic_pcm16', pcm16Base64: uint8ToBase64(preChunk) }),
+                );
+              } else {
+                session.pendingWsChunks.push(preChunk);
+                if (session.pendingWsChunks.length > 40) session.pendingWsChunks.shift();
               }
             }
+            session.preRoll = [];
           }
 
-          if (session.speechDetected && now - session.segmentStartedAt >= 12000) {
-            if (session.recorder && session.recorder.state === 'recording') {
-              session.recorder.stop();
+          if (isVoice || (session.speechDetected && now - session.lastVoiceAt < 1050)) {
+            if (wsOpen) {
+              while (session.pendingWsChunks.length > 0) {
+                const queued = session.pendingWsChunks.shift();
+                if (queued) {
+                  liveWsRef.current!.send(
+                    JSON.stringify({ type: 'mic_pcm16', pcm16Base64: uint8ToBase64(queued) }),
+                  );
+                }
+              }
+              liveWsRef.current!.send(
+                JSON.stringify({
+                  type: 'mic_pcm16',
+                  pcm16Base64: uint8ToBase64(pcm16Bytes),
+                }),
+              );
+            } else {
+              session.pendingWsChunks.push(pcm16Bytes);
+              if (session.pendingWsChunks.length > 40) session.pendingWsChunks.shift();
             }
-          } else if (!session.speechDetected && now - session.segmentStartedAt >= 7000) {
-            session.discardSegment = true;
-            if (session.recorder && session.recorder.state === 'recording') {
-              session.recorder.stop();
+          } else if (session.speechDetected) {
+            session.speechDetected = false;
+            setMicSpeechDetected(false);
+            if (wsOpen) {
+              liveWsRef.current!.send(JSON.stringify({ type: 'flush_phrase' }));
+            }
+          } else {
+            session.preRoll.push(pcm16Bytes);
+            if (session.preRoll.length > 5) session.preRoll.shift();
+          }
+          return;
+        }
+
+        // Path B: Utterance WAV stream for ElevenLabs Direct Speech-to-Speech or fallback
+        if (justStartedSpeech && session.preRoll.length > 0) {
+          session.utteranceChunks.push(...session.preRoll);
+          session.preRoll = [];
+        }
+        if (session.speechDetected) {
+          session.utteranceChunks.push(pcm16Bytes);
+          if (!isVoice) {
+            if (!session.silenceSince) session.silenceSince = now;
+            if (now - session.silenceSince >= 520) {
+              flushUtteranceChunks(false);
+              return;
             }
           }
-        }, 100);
-      }
+          if (now - session.segmentStartedAt >= 9000) {
+            flushUtteranceChunks(false);
+          }
+        } else {
+          session.preRoll.push(pcm16Bytes);
+          if (session.preRoll.length > 5) session.preRoll.shift();
+        }
+      };
+
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(captureCtx.destination);
     } catch {
       stopLiveMicSession();
       setErrorMsg('Tap "Start Live Mic" above and allow microphone access to talk live.');
@@ -831,22 +1228,28 @@ export function DialerPanel({
   };
 
   const handleManualSendMicNow = () => {
-    const session = micSessionRef.current;
-    if (!session || !session.recorder || session.recorder.state !== 'recording') return;
-    session.manualFlush = true;
-    session.discardSegment = false;
-    session.recorder.stop();
+    flushUtteranceChunks(true);
+  };
+
+  const handleBargeIn = () => {
+    if (liveWsRef.current && liveWsRef.current.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(JSON.stringify({ type: 'barge_in' }));
+    }
+    setSpeaking(false);
   };
 
   const handleEndCall = async () => {
-    if (!activeCall) return;
+    const callToEnd = activeCall;
+    if (!callToEnd) return;
     stopOutboundRing();
     stopLiveMicSession();
+    activeCallRef.current = null;
+    closeLiveWs();
     playHangupTone();
     pendingOpeningClipRef.current = null;
     const durationSec =
-      activeCall.phase === 'connected'
-        ? Math.max(1, Math.floor((Date.now() - activeCall.startedAt) / 1000))
+      callToEnd.phase === 'connected'
+        ? Math.max(1, Math.floor((Date.now() - callToEnd.startedAt) / 1000))
         : 0;
     try {
       const token = await getToken();
@@ -946,12 +1349,79 @@ export function DialerPanel({
             <div className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed">
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0 text-slate-500" />
               <span>
-                Currently speaking with Gemini’s stock voice (<strong>{workspace?.baseVoiceName || 'Charon'}</strong>). To make calls sound like your own voice, add <code className="font-mono">FISH_AUDIO_API_KEY</code> or <code className="font-mono">CARTESIA_API_KEY</code> in Secrets and clone a sample in <strong>Voice Clone Studio</strong>.
+                Currently speaking with Gemini’s stock voice (<strong>{workspace?.baseVoiceName || 'Charon'}</strong>). To make calls sound like your own voice, add <code className="font-mono">FISH_AUDIO_API_KEY</code>, <code className="font-mono">CARTESIA_API_KEY</code>, or <code className="font-mono">ELEVENLABS_API_KEY</code> in Secrets and clone a sample in <strong>Voice Clone Studio</strong>.
               </span>
             </div>
           )}
 
           <div className="space-y-4">
+            {/* Selectable Live Speech Engine Option 1A vs Option 1B */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600">Live Voice Engine</label>
+                {activeCall?.phase === 'connected' && wsConnected && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                    <Radio className="w-3 h-3 animate-pulse" />
+                    {activeCall.mode === 'pstn'
+                      ? twilioStreamConnected
+                        ? 'Two-way voice linked'
+                        : 'Live voice ready'
+                      : 'Live stream linked'}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSelectEngine('streaming-stt-tts')}
+                  className={`p-2.5 text-left rounded-lg border transition-colors ${
+                    liveEngine === 'streaming-stt-tts'
+                      ? 'bg-teal-50/70 border-teal-700 text-slate-900'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Radio className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                    <span>Streaming STT → Voice</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                    Live captions · Cheapest · Best voice clarity
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSelectEngine('speech-to-speech')}
+                  className={`p-2.5 text-left rounded-lg border transition-colors ${
+                    liveEngine === 'speech-to-speech'
+                      ? 'bg-teal-50/70 border-teal-700 text-slate-900'
+                      : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                    <Zap className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                    <span>Direct Speech-to-Speech</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                    Raw emotion · ElevenLabs S2S
+                  </p>
+                </button>
+              </div>
+              {liveEngine === 'speech-to-speech' && !elevenS2sConfigured && (
+                <div className="flex items-start gap-2 p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-snug">
+                  <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-500" />
+                  <span>
+                    True Direct Speech-to-Speech requires <code className="font-mono">ELEVENLABS_API_KEY</code> in Secrets and an ElevenLabs clone in Voice Studio. Until set, it runs via your active voice automatically.
+                  </span>
+                </div>
+              )}
+              {engineNotice && (
+                <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+                  {engineNotice}
+                </p>
+              )}
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1.5">
                 Quick-pick contact
@@ -1030,9 +1500,11 @@ export function DialerPanel({
                           <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-900">
                             <Mic className="w-3.5 h-3.5 text-emerald-700 animate-pulse" />
                             {speaking
-                              ? 'Sending cloned voice to caller...'
+                              ? 'Streaming cloned voice...'
                               : micSpeechDetected
-                                ? 'Voice detected — pauses auto-send...'
+                                ? liveEngine === 'streaming-stt-tts'
+                                  ? 'Streaming live speech...'
+                                  : 'Voice detected — pause sends audio...'
                                 : 'Live Mic Listening — speak naturally'}
                           </span>
                           <span className="text-[11px] font-mono tabular-nums text-emerald-700">
@@ -1045,6 +1517,17 @@ export function DialerPanel({
                             style={{ width: `${Math.max(4, micLevel)}%` }}
                           />
                         </div>
+                        {callerSpeaking && (
+                          <div className="flex items-center gap-1.5 text-[11px] font-medium text-teal-800">
+                            <Volume2 className="w-3.5 h-3.5 animate-pulse" />
+                            <span>Caller speaking through your speakers...</span>
+                          </div>
+                        )}
+                        {liveCaption && (
+                          <p className="text-xs text-emerald-950 bg-white/70 rounded px-2 py-1 border border-emerald-200/70">
+                            {liveCaption}
+                          </p>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <button
@@ -1056,6 +1539,15 @@ export function DialerPanel({
                           <Send className="w-3.5 h-3.5" />
                           {speaking ? 'Sending...' : 'Send Now'}
                         </button>
+                        {speaking && activeCall.mode === 'pstn' && (
+                          <button
+                            type="button"
+                            onClick={handleBargeIn}
+                            className="h-10 px-3 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Interrupt
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={handleToggleMicSpeak}
@@ -1074,7 +1566,7 @@ export function DialerPanel({
                       className="w-full h-11 px-4 inline-flex items-center justify-center gap-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
                     >
                       <Mic className="w-4 h-4" />
-                      {speaking ? 'Sending Cloned Voice...' : 'Start Live Mic (Auto-Send)'}
+                      {speaking ? 'Sending Cloned Voice...' : 'Start Live Mic'}
                     </button>
                   )}
                   {lastSpokenText && (
@@ -1115,7 +1607,7 @@ export function DialerPanel({
                     )}
                   </div>
                   <p className="text-xs text-slate-500">
-                    Leave blank to connect right away and talk live via mic once the call starts.
+                    Leave blank to connect right away and talk live via WebSocket mic stream once answered.
                   </p>
                 </div>
               )}
@@ -1210,7 +1702,7 @@ export function DialerPanel({
                 {activeCall
                   ? activeCall.phase === 'ringing'
                     ? `Ringing via ${activeCall.mode === 'pstn' ? 'carrier' : 'preview'}... waiting for answer`
-                    : `${activeCall.mode === 'pstn' ? 'Connected over carrier' : 'Local voice preview'} · Est. cost $${(activeCall.accumulatedCostCents / 100).toFixed(4)}`
+                    : `${activeCall.mode === 'pstn' ? 'Connected over two-way live stream' : 'Local voice preview'} · Est. cost $${(activeCall.accumulatedCostCents / 100).toFixed(4)}`
                   : 'Use saved Quick-Speak phrases or optional typed responses during an active call.'}
               </p>
             </div>
@@ -1242,7 +1734,7 @@ export function DialerPanel({
                     void handleMidCallSpeak(livePhrase);
                   }
                 }}
-                disabled={!activeCall || activeCall.phase !== 'connected' || speaking || micRecording}
+                disabled={!activeCall || activeCall.phase !== 'connected' || speaking}
                 placeholder={
                   activeCall?.phase === 'ringing'
                     ? 'Waiting for recipient to answer...'
@@ -1255,7 +1747,7 @@ export function DialerPanel({
               <button
                 type="button"
                 disabled={
-                  !activeCall || activeCall.phase !== 'connected' || speaking || micRecording || !livePhrase.trim()
+                  !activeCall || activeCall.phase !== 'connected' || speaking || !livePhrase.trim()
                 }
                 onClick={() => handleMidCallSpeak(livePhrase)}
                 className="h-10 px-4 inline-flex items-center gap-2 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"

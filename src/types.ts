@@ -1,6 +1,7 @@
 import type { Timestamp } from 'firebase/firestore';
 
 export type TelephonyProvider = 'telnyx' | 'twilio' | 'plivo';
+export type LiveSpeechEngine = 'streaming-stt-tts' | 'speech-to-speech';
 export type VoiceProvider =
   | 'fish-audio'
   | 'cartesia'
@@ -116,6 +117,8 @@ export interface ProviderStatus {
   voiceCloneConfigured: boolean;
   activeVoiceProvider: VoiceProvider;
   geminiConfigured: boolean;
+  speechToSpeechAvailable?: boolean;
+  websocketEnabled?: boolean;
   webhookUrlTelnyx: string;
   webhookUrlTwilio: string;
   callWebhookUrlTelnyx?: string;

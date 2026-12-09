@@ -577,10 +577,15 @@ export default function App() {
     setAnsweringIncoming(true);
     try {
       const token = await getToken();
-      await fetch(`/api/calls/inbound/${encodeURIComponent(incomingCall.providerCallId)}/answer`, {
+      const resp = await fetch(`/api/calls/inbound/${encodeURIComponent(incomingCall.providerCallId)}/answer`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (!resp.ok) {
+        playHangupTone();
+        setIncomingCall(null);
+        return;
+      }
 
       const logId = makeDocId('call');
       const mode = incomingCall.provider === 'local-preview' ? 'local-preview' : 'pstn';
